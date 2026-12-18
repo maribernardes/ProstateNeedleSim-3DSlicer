@@ -1,0 +1,494 @@
+{
+  "_about": "Anatomy table for the pelvis MPM simulation. Segments are matched by name (case-insensitive): 'match' lists substrings, the first matching entry wins. Unmatched segments use 'default'. Material values are PLACEHOLDERS for a first working version, not calibrated literature values. Units: E and bulk modulus in Pa, rho in kg/m^3, distances in mm.",
+  "default": {
+    "role": "soft",
+    "material": "soft_default",
+    "priority": 10
+  },
+  "segments": [
+    {
+      "match": [
+        "fascia"
+      ],
+      "role": "soft",
+      "material": "fascia",
+      "priority": 1,
+      "_note": "filler: everything inside the body not otherwise segmented (lowest priority)"
+    },
+    {
+      "match": [
+        "skin"
+      ],
+      "role": "soft",
+      "material": "skin",
+      "priority": 5
+    },
+    {
+      "match": [
+        "pelvic bone",
+        "sacrum",
+        "femur",
+        "coccyx"
+      ],
+      "role": "rigid"
+    },
+    {
+      "match": [
+        "puboprostatic"
+      ],
+      "role": "soft",
+      "material": "ligament",
+      "priority": 100
+    },
+    {
+      "match": [
+        "prostate"
+      ],
+      "role": "soft",
+      "material": "prostate",
+      "priority": 90
+    },
+    {
+      "match": [
+        "urethra"
+      ],
+      "role": "soft",
+      "material": "urethra",
+      "priority": 80
+    },
+    {
+      "match": [
+        "anal can"
+      ],
+      "role": "soft",
+      "material": "bowel",
+      "priority": 70
+    },
+    {
+      "match": [
+        "bladder"
+      ],
+      "role": "soft",
+      "material": "bladder_wall",
+      "priority": 60,
+      "hollow": {
+        "wall_mm": 4.0,
+        "core_material": "urine"
+      }
+    },
+    {
+      "match": [
+        "rectum"
+      ],
+      "role": "soft",
+      "material": "bowel",
+      "priority": 50
+    },
+    {
+      "match": [
+        "colon"
+      ],
+      "role": "soft",
+      "material": "bowel",
+      "priority": 40
+    },
+    {
+      "match": [
+        "perineal membrane",
+        "perineal body",
+        "anococcygeal"
+      ],
+      "role": "soft",
+      "material": "membrane",
+      "priority": 30
+    },
+    {
+      "match": [
+        "muscle",
+        "diaphragm",
+        "sphincter",
+        "cruras",
+        "bulb"
+      ],
+      "role": "soft",
+      "material": "muscle",
+      "priority": 20
+    }
+  ],
+  "materials": {
+    "soft_default": {
+      "model": "neohookean",
+      "E": 10000.0,
+      "nu": 0.45,
+      "rho": 1050.0
+    },
+    "prostate": {
+      "model": "neohookean",
+      "E": 60000.0,
+      "nu": 0.45,
+      "rho": 1060.0,
+      "_note": "Krouskop et al. 1998, normal prostate 55-70 kPa (BPH 36-41 kPa, cancer ~100-240 kPa)"
+    },
+    "urethra": {
+      "model": "neohookean",
+      "E": 20000.0,
+      "nu": 0.45,
+      "rho": 1050.0
+    },
+    "bowel": {
+      "model": "neohookean",
+      "E": 15000.0,
+      "nu": 0.45,
+      "rho": 1050.0
+    },
+    "bladder_wall": {
+      "model": "neohookean",
+      "E": 5000.0,
+      "nu": 0.45,
+      "rho": 1050.0,
+      "_note": "soft/slack wall: the bladder is emptied before the procedure and only partly refilled, so intravesical pressure is low"
+    },
+    "urine": {
+      "model": "fluid",
+      "bulk_modulus": 100000.0,
+      "rho": 1010.0,
+      "_note": "weakly compressible: real urine is ~2 GPa, which an explicit solver cannot step; 100 kPa keeps volume change ~1% per kPa"
+    },
+    "muscle": {
+      "model": "neohookean",
+      "E": 25000.0,
+      "nu": 0.45,
+      "rho": 1060.0
+    },
+    "membrane": {
+      "model": "neohookean",
+      "E": 40000.0,
+      "nu": 0.45,
+      "rho": 1100.0
+    },
+    "ligament": {
+      "model": "neohookean",
+      "E": 50000.0,
+      "nu": 0.4,
+      "rho": 1100.0
+    },
+    "fascia": {
+      "model": "neohookean",
+      "E": 20000.0,
+      "nu": 0.45,
+      "rho": 950.0,
+      "_note": "Filler for unsegmented tissue (mostly fat/loose connective tissue). E = 20 kPa from fat in Krouskop et al. 1998 (breast fat 18-24 kPa; proxy, no pelvic fat data)."
+    },
+    "skin": {
+      "model": "neohookean",
+      "E": 60000.0,
+      "nu": 0.45,
+      "rho": 1100.0,
+      "_note": "PLACEHOLDER, thickness-scaled: modelled E = real E x (real thickness / modelled thickness); e.g. ~120 kPa x (2 mm / 4 mm). Stiffer skin shortens the explicit time step."
+    }
+  },
+  "anchor_defaults": {
+    "radius_mm": 3.0,
+    "stiffness_per_particle": 50.0,
+    "_note": "radius_mm: particles of the structure within this distance of the target are attached. stiffness in N/m per attached particle (spring to its initial position for rigid targets, to the nearest target particle for soft targets)"
+  },
+  "attachments": [
+    {
+      "structure": "pelvic diaphragm",
+      "to": "pelvic bone"
+    },
+    {
+      "structure": "pelvic diaphragm",
+      "to": "obturator internus",
+      "_note": "tendinous arch of levator ani"
+    },
+    {
+      "structure": "pelvic diaphragm",
+      "to": "perineal body"
+    },
+    {
+      "structure": "pelvic diaphragm",
+      "to": "anococcygeal"
+    },
+    {
+      "structure": "pelvic diaphragm",
+      "to": "anal can",
+      "radius_mm": 6.0,
+      "_note": "puborectalis sling at the anorectal junction; 3.9 mm gap in v4"
+    },
+    {
+      "structure": "coccygenus",
+      "to": "pelvic bone"
+    },
+    {
+      "structure": "coccygenus",
+      "to": "sacrum"
+    },
+    {
+      "structure": "obturator internus",
+      "to": "pelvic bone"
+    },
+    {
+      "structure": "obturator internus",
+      "to": "femur"
+    },
+    {
+      "structure": "piriformis",
+      "to": "sacrum"
+    },
+    {
+      "structure": "piriformis",
+      "to": "femur"
+    },
+    {
+      "structure": "puboprostatic",
+      "to": "pelvic bone"
+    },
+    {
+      "structure": "puboprostatic",
+      "to": "prostate"
+    },
+    {
+      "structure": "prostate",
+      "to": "bladder",
+      "near": {
+        "segment": "urethra",
+        "radius_mm": 8.0
+      },
+      "_note": "bladder neck only"
+    },
+    {
+      "structure": "prostate",
+      "to": "urethra"
+    },
+    {
+      "structure": "bladder",
+      "to": "urethra"
+    },
+    {
+      "structure": "rectum",
+      "to": "colon"
+    },
+    {
+      "structure": "rectum",
+      "to": "anal can"
+    },
+    {
+      "structure": "annal sphincter",
+      "to": "anal can"
+    },
+    {
+      "structure": "annal sphincter",
+      "to": "perineal body"
+    },
+    {
+      "structure": "annal sphincter",
+      "to": "anococcygeal"
+    },
+    {
+      "structure": "anococcygeal",
+      "to": "sacrum"
+    },
+    {
+      "structure": "urethra",
+      "to": "perineal membrane"
+    },
+    {
+      "structure": "urethra",
+      "to": "penis bulb"
+    },
+    {
+      "structure": "perineal membrane",
+      "to": "pelvic bone"
+    },
+    {
+      "structure": "perineal membrane",
+      "to": "perineal body"
+    },
+    {
+      "structure": "perineal membrane",
+      "to": "penis bulb"
+    },
+    {
+      "structure": "perineal body",
+      "to": "bulbospongiosus"
+    },
+    {
+      "structure": "perineal body",
+      "to": "transverse perineal"
+    },
+    {
+      "structure": "superficial transverse perineal",
+      "to": "pelvic bone",
+      "radius_mm": 6.0,
+      "_note": "3.6 mm gap in v4"
+    },
+    {
+      "structure": "ischiocavernosus",
+      "to": "pelvic bone"
+    },
+    {
+      "structure": "ischiocavernosus",
+      "to": "penis cruras"
+    },
+    {
+      "structure": "penis cruras",
+      "to": "pelvic bone"
+    },
+    {
+      "structure": "fascia",
+      "to": "pelvic bone",
+      "_note": "connective tissue continuous with the periosteum"
+    },
+    {
+      "structure": "fascia",
+      "to": "sacrum"
+    },
+    {
+      "structure": "fascia",
+      "to": "femur"
+    }
+  ],
+  "sliding_pairs": [
+    [
+      "prostate",
+      "rectum"
+    ],
+    [
+      "prostate",
+      "pelvic diaphragm"
+    ],
+    [
+      "prostate",
+      "bladder"
+    ],
+    [
+      "bladder",
+      "rectum"
+    ],
+    [
+      "bladder",
+      "colon"
+    ],
+    [
+      "pelvic diaphragm",
+      "rectum"
+    ],
+    [
+      "pelvic diaphragm",
+      "obturator internus"
+    ]
+  ],
+  "_sliding_note": "sliding_pairs are not enforced yet (needs multi-field contact); recorded for phase 2. Bone is always slip-only.",
+  "needle": {
+    "_about": "17G flexible needle (Euler-Bernoulli beam, clamped at the template). Tip: press -> puncture (puncture_force_N) -> cut (cutting_force_N). Shaft: lateral springs + axial stick-slip friction (friction_N_per_mm). Force values CALIBRATED (8 mm grid, default target) so that the max axial force before the prostate (14.1 N) and inside the prostate (10.4 N) match Podder et al. 2006 (17G in vivo: 13.75 +/- 3.40 N and 9.20 +/- 3.70 N); friction is uniform along the shaft as measured by Kataoka et al. 2002 (canine prostate). Per-structure puncture values other than skin are NOT individually calibrated. See README 'Calibration'.",
+    "gauge": 17,
+    "outer_diameter_mm": 1.473,
+    "inner_diameter_mm": 1.067,
+    "length_mm": 200.0,
+    "young_modulus_Pa": 193000000000.0,
+    "_tube_note": "stainless steel tube; ID and E from memory, to verify against the needle datasheet",
+    "element_mm": 2.5,
+    "_element_note": "beam element length (clamped at the template, free at the tip)",
+    "bevel_lateral_ratio": 0.2,
+    "bevel_angle_deg": 0.0,
+    "bevel_deflection": "toward_point",
+    "_bevel_note": "bevel_angle_deg = needle roll: sharp point at 0 = 12 o'clock (anterior), clockwise as seen from the operator looking toward the tip (90 = 3 o'clock = patient left). Lateral tip force = bevel_lateral_ratio (PLACEHOLDER) x axial tip force, toward the sharp point ('toward_point', away from the bevel face) or 'toward_face'.",
+    "default_target": {
+      "segment": "prostate",
+      "offset_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "_note": "default target = centroid of this segment + offset (RAS mm)"
+    },
+    "entry": {
+      "skin_segment": "skin",
+      "gap_mm": 2.0,
+      "direction": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "_note": "needle starts gap_mm outside the skin on the straight I->S line through the target"
+    },
+    "lateral_stiffness_factor": 1.0,
+    "_lateral_note": "tissue-needle lateral spring per captured particle = factor x E_tissue x h / particles per slice",
+    "insertion_speed_mm_s": 50.0,
+    "max_turn_deg_s": 30.0,
+    "_speed_note": "insertion/withdrawal speed along the needle axis (also the speed the template moves). Simulation cost per mm of insertion scales with 1/speed.",
+    "capture_radius_mm": null,
+    "_capture_note": "null = particle spacing (dx/2)",
+    "tip_depth_mm": null,
+    "_tip_note": "length of the region ahead of the tip that is pushed; null = particle spacing",
+    "axial_stiffness_factor": 1.0,
+    "_axial_note": "axial stick-slip friction: each captured particle is tied to the needle by an axial spring (factor x lateral spring) capped at friction_N_per_mm (Coulomb); stick displacement before slip = cap / spring",
+    "contact_stiffness_N_per_mm": 5.0,
+    "_contact_note": "penalty spring between the tip and the tissue it presses on, before puncture",
+    "puncture_force_N": {
+      "default": 2.0,
+      "fascia": 0.5,
+      "skin": 14.0,
+      "prostate": 3.0,
+      "urethra": 2.0,
+      "bowel": 2.0,
+      "bladder_wall": 1.5,
+      "urine": 0.0,
+      "muscle": 3.0,
+      "membrane": 4.0,
+      "ligament": 4.0,
+      "soft_default": 2.0
+    },
+    "cutting_force_N": {
+      "default": 1.0,
+      "fascia": 0.8,
+      "skin": 2.0,
+      "prostate": 1.0,
+      "urethra": 1.0,
+      "bowel": 1.0,
+      "bladder_wall": 0.5,
+      "urine": 0.0,
+      "muscle": 1.5,
+      "membrane": 1.5,
+      "ligament": 1.5,
+      "soft_default": 1.0
+    },
+    "friction_N_per_mm": {
+      "default": 0.1,
+      "fascia": 0.1,
+      "skin": 0.1,
+      "prostate": 0.1,
+      "urethra": 0.1,
+      "bowel": 0.1,
+      "bladder_wall": 0.05,
+      "urine": 0.0,
+      "muscle": 0.1,
+      "membrane": 0.1,
+      "ligament": 0.1,
+      "soft_default": 0.1
+    },
+    "_calibration": {
+      "grid_mm": 8.0,
+      "targets": "Podder TK et al., Proc 28th IEEE EMBS 2006, pp 3652-3655 (17G, n=12 patients)",
+      "result_N": {
+        "max_before_prostate": 14.08,
+        "max_in_prostate": 10.42
+      },
+      "note": "puncture and contact values depend on grid spacing (tip contact acts over ~one particle spacing); re-check when changing dx"
+    }
+  },
+  "display": {
+    "hide_3d": [
+      "fascia"
+    ],
+    "hide_2d": [
+      "fascia"
+    ],
+    "_note": "segments (name substrings) whose particles / deforming outlines start hidden"
+  },
+  "boundary": {
+    "pin_mm": 6.0,
+    "_note": "soft particles within this distance of the field-of-view faces are held fixed (tissue cut by the image boundary)"
+  }
+}

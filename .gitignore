@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.DS_Store
+build/
+*.seg.nrrd.bak
+# simulation outputs
+outputs/

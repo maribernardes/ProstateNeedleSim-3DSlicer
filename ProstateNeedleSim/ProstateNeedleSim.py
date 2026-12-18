@@ -1,0 +1,454 @@
+"""ProstateNeedleSim: transperineal prostate needle insertion with deformable pelvic anatomy.
+
+Scripted module. The simulation core is in ProstateNeedleSimLib (no Slicer dependency except
+ProstateNeedleSimLib.scene). Tissue mechanics uses kernels from Steve Pieper's SlicerTissue
+(https://github.com/pieper/SlicerTissue), located through the "SlicerTissue folder" setting.
+"""
+import importlib, os
+
+import ctk, qt, slicer
+from slicer.ScriptedLoadableModule import (ScriptedLoadableModule, ScriptedLoadableModuleWidget,
+                                           ScriptedLoadableModuleLogic, ScriptedLoadableModuleTest)
+
+SETTINGS = "ProstateNeedleSim"
+MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CONFIG = os.path.join(MODULE_DIR, "Resources", "Configs", "default_config.json")
+
+
+def ensure_dependencies():
+    """Install Python packages the simulation needs into Slicer's Python, if missing."""
+    for pkg, mod in (("warp-lang", "warp"), ("scipy", "scipy")):
+        try:
+            __import__(mod)
+        except ImportError:
+            if not slicer.util.confirmOkCancelDisplay(f"ProstateNeedleSim needs the Python package '{pkg}'. Install it now?"):
+                raise ImportError(f"{pkg} is required")
+            slicer.util.pip_install(pkg)
+
+
+class ProstateNeedleSim(ScriptedLoadableModule):
+    def __init__(self, parent):
+        ScriptedLoadableModule.__init__(self, parent)
+        parent.title = "Prostate Needle Sim"
+        parent.categories = ["Simulation"]
+        parent.dependencies = []
+        parent.contributors = ["ProstateNeedleSim authors"]
+        parent.helpText = (
+            "Physics-based simulation of transperineal prostate needle insertion: deformable pelvic "
+            "anatomy (material point method, built from a segmentation) and a flexible bevel-tip needle. "
+            "Set the SlicerTissue folder, choose the segmentation, build, then insert the needle.")
+        parent.acknowledgementText = (
+            "Tissue mechanics kernels from SlicerTissue by Steve Pieper (https://github.com/pieper/SlicerTissue).")
+
+
+class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
+    def setup(self):
+        ScriptedLoadableModuleWidget.setup(self)
+        self.logic = ProstateNeedleSimLogic()
+        s = qt.QSettings()
+
+        # Two tabs: configuration (Setup) and running (Run)
+        self.tabs = qt.QTabWidget()
+        self.layout.addWidget(self.tabs)
+        setupTab = qt.QWidget(); setupLay = qt.QVBoxLayout(setupTab)
+        runTab = qt.QWidget(); runLay = qt.QVBoxLayout(runTab)
+        self.tabs.addTab(setupTab, "1. Setup")
+        self.tabs.addTab(runTab, "2. Run")
+        self.runTabIndex = 1
+        intro = qt.QLabel("Choose the segmentation, target and model, then build.")
+        intro.wordWrap = True; setupLay.addWidget(intro)
+
+        # --- Inputs ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Inputs"; setupLay.addWidget(box)
+        form = qt.QFormLayout(box)
+        self.segSelector = slicer.qMRMLNodeComboBox()
+        self.segSelector.nodeTypes = ["vtkMRMLSegmentationNode"]
+        self.segSelector.noneEnabled = False; self.segSelector.addEnabled = False; self.segSelector.removeEnabled = False
+        self.segSelector.setMRMLScene(slicer.mrmlScene)
+        self.segSelector.toolTip = "Pelvic segmentation (segment names are matched by the configuration)"
+        form.addRow("Segmentation:", self.segSelector)
+        self.tissuePath = ctk.ctkPathLineEdit()
+        self.tissuePath.filters = ctk.ctkPathLineEdit.Dirs
+        self.tissuePath.currentPath = s.value(f"{SETTINGS}/SlicerTissuePath", "")
+        self.tissuePath.toolTip = "Folder of your SlicerTissue checkout (https://github.com/pieper/SlicerTissue)"
+        form.addRow("SlicerTissue folder:", self.tissuePath)
+        self.configPath = ctk.ctkPathLineEdit()
+        self.configPath.filters = ctk.ctkPathLineEdit.Files
+        self.configPath.nameFilters = ["*.json"]
+        self.configPath.currentPath = s.value(f"{SETTINGS}/ConfigPath", DEFAULT_CONFIG)
+        self.configPath.toolTip = "Anatomy / material / needle configuration (JSON)"
+        form.addRow("Configuration:", self.configPath)
+
+        # --- Target ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Target"; setupLay.addWidget(box)
+        form = qt.QFormLayout(box)
+        self.rasRadio = qt.QRadioButton("RAS coordinates")
+        self.markupRadio = qt.QRadioButton("Markup point")
+        self.rasRadio.checked = True
+        self.targetGroup = qt.QButtonGroup(); self.targetGroup.addButton(self.rasRadio); self.targetGroup.addButton(self.markupRadio)
+        row = qt.QHBoxLayout(); row.addWidget(self.rasRadio); row.addWidget(self.markupRadio); row.addStretch(1)
+        form.addRow("Target type:", row)
+        self.rasWidget = ctk.ctkCoordinatesWidget()
+        self.rasWidget.dimension = 3; self.rasWidget.decimals = 1; self.rasWidget.singleStep = 0.5
+        self.rasWidget.minimum = -1000.0; self.rasWidget.maximum = 1000.0
+        self.rasWidget.coordinates = "0,0,0"
+        self.rasWidget.toolTip = "Target R, A, S (mm) in the undeformed (planning) anatomy"
+        self.centroidButton = qt.QPushButton("Prostate centroid")
+        self.centroidButton.toolTip = "Fill in the default target from the configuration (centroid of the prostate segment)"
+        row = qt.QHBoxLayout(); row.addWidget(self.rasWidget, 1); row.addWidget(self.centroidButton)
+        form.addRow("R, A, S (mm):", row)
+        self.markupSelector = slicer.qMRMLNodeComboBox()
+        self.markupSelector.nodeTypes = ["vtkMRMLMarkupsFiducialNode"]
+        self.markupSelector.noneEnabled = True; self.markupSelector.addEnabled = True
+        self.markupSelector.removeEnabled = False; self.markupSelector.renameEnabled = True
+        self.markupSelector.baseName = "Needle target"
+        self.markupSelector.setMRMLScene(slicer.mrmlScene)
+        self.markupSelector.toolTip = "Point list whose first point is the target"
+        self.placeWidget = slicer.qSlicerMarkupsPlaceWidget()
+        self.placeWidget.setMRMLScene(slicer.mrmlScene)
+        self.placeWidget.placeMultipleMarkups = slicer.qSlicerMarkupsPlaceWidget.ForcePlaceSingleMarkup
+        self.placeWidget.buttonsVisible = False; self.placeWidget.placeButton().show()
+        row = qt.QHBoxLayout(); row.addWidget(self.markupSelector, 1); row.addWidget(self.placeWidget)
+        form.addRow("Markup point:", row)
+        self.targetReadout = qt.QLabel("Current target: (build first)"); self.targetReadout.wordWrap = True
+        form.addRow(self.targetReadout)
+        self._rasEdited = False
+
+        # --- Model ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Model"; setupLay.addWidget(box)
+        form = qt.QFormLayout(box)
+        from ProstateNeedleSimLib import SOLVERS, NEEDLE_MODELS
+        self.solverCombo = qt.QComboBox()
+        for key, d in SOLVERS.items():
+            self.solverCombo.addItem(d["label"], key)
+            self.solverCombo.setItemData(self.solverCombo.count - 1, d["description"], qt.Qt.ToolTipRole)
+        form.addRow("Tissue model:", self.solverCombo)
+        self.needleModelCombo = qt.QComboBox()
+        for key, d in NEEDLE_MODELS.items():
+            self.needleModelCombo.addItem(d["label"], key)
+        form.addRow("Needle model:", self.needleModelCombo)
+        self.dxSpin = qt.QDoubleSpinBox()
+        self.dxSpin.setRange(0.0, 10.0); self.dxSpin.setSingleStep(0.5); self.dxSpin.setDecimals(1)
+        self.dxSpin.setSuffix(" mm"); self.dxSpin.setSpecialValueText("auto (8 mm CPU / 3 mm GPU)")
+        self.dxSpin.value = 0.0
+        self.dxSpin.toolTip = "MPM grid spacing (particles are placed at half this spacing)"
+        form.addRow("Grid spacing:", self.dxSpin)
+        self.buildButton = qt.QPushButton("Build simulation")
+        self.buildButton.toolTip = "Build particles, bone surface, anchors and needle from the segmentation (rebuilds if one exists)"
+        self.buildButton.minimumHeight = 32
+        setupLay.addWidget(self.buildButton)
+        setupLay.addStretch(1)
+
+        # Run tab: summary of what is built
+        summaryBox = qt.QGroupBox("Built simulation"); runLay.addWidget(summaryBox)
+        sl = qt.QVBoxLayout(summaryBox)
+        self.modelSummary = qt.QLabel("Nothing built yet: use the Setup tab."); self.modelSummary.wordWrap = True
+        self.targetRunReadout = qt.QLabel(""); self.targetRunReadout.wordWrap = True
+        sl.addWidget(self.modelSummary); sl.addWidget(self.targetRunReadout)
+
+        # --- Needle ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Needle"; runLay.addWidget(box)
+        form = qt.QFormLayout(box)
+        self.rollSpin = qt.QSpinBox(); self.rollSpin.setRange(0, 359); self.rollSpin.setWrapping(True)
+        self.rollSpin.setSuffix(" deg"); self.rollSpin.singleStep = 15
+        self.rollSpin.toolTip = "Bevel sharp point: 0 = 12 o'clock (anterior), clockwise as seen by the operator (90 = 3 o'clock = patient left)"
+        self.rollLabel = qt.QLabel("12 o'clock")
+        row = qt.QHBoxLayout(); row.addWidget(self.rollSpin); row.addWidget(self.rollLabel)
+        form.addRow("Roll:", row)
+        self.speedSpin = qt.QDoubleSpinBox(); self.speedSpin.setRange(1.0, 200.0); self.speedSpin.setSuffix(" mm/s")
+        self.speedSpin.value = 50.0
+        form.addRow("Insertion speed:", self.speedSpin)
+        self.depthSpin = qt.QDoubleSpinBox(); self.depthSpin.setRange(0.0, 200.0); self.depthSpin.setSuffix(" mm")
+        self.depthSpin.toolTip = "Depth beyond the entry point"
+        self.depthButton = qt.QPushButton("Go to depth")
+        row = qt.QHBoxLayout(); row.addWidget(self.depthSpin); row.addWidget(self.depthButton)
+        form.addRow("Depth:", row)
+        self.insertButton = qt.QPushButton("Insert to planned depth")
+        self.insertButton.toolTip = "Insert to the target depth computed now (the needle does not follow the target afterwards)"
+        self.withdrawButton = qt.QPushButton("Withdraw")
+        row = qt.QHBoxLayout(); row.addWidget(self.insertButton); row.addWidget(self.withdrawButton)
+        form.addRow(row)
+
+        # --- Simulation ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Simulation"; runLay.addWidget(box)
+        lay = qt.QHBoxLayout(box)
+        self.runButton = qt.QPushButton("Pause"); self.runButton.checkable = True
+        self.resetButton = qt.QPushButton("Reset")
+        self.cleanupButton = qt.QPushButton("Remove simulation")
+        for b in (self.runButton, self.resetButton, self.cleanupButton):
+            lay.addWidget(b)
+
+        # --- Display ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Display"; box.collapsed = True; runLay.addWidget(box)
+        form = qt.QFormLayout(box)
+        self.particlesCheck = qt.QCheckBox("Particles in 3D view"); self.particlesCheck.checked = True
+        self.surfaces3dCheck = qt.QCheckBox("Deforming surfaces in 3D view"); self.surfaces3dCheck.checked = False
+        self.dispCheck = qt.QCheckBox("Colour surfaces by displacement (0-6 mm)")
+        for c in (self.particlesCheck, self.surfaces3dCheck, self.dispCheck):
+            form.addRow(c)
+        self.plotButton = qt.QPushButton("Plot needle forces")
+        self.punctureButton = qt.QPushButton("List punctures")
+        row = qt.QHBoxLayout(); row.addWidget(self.plotButton); row.addWidget(self.punctureButton)
+        form.addRow(row)
+
+        # --- Status ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Status"; runLay.addWidget(box)
+        lay = qt.QVBoxLayout(box)
+        self.statusLabel = qt.QLabel("Not built."); self.statusLabel.wordWrap = True
+        self.statusLabel.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
+        lay.addWidget(self.statusLabel)
+        runLay.addStretch(1)
+
+        # connections
+        self.buildButton.connect("clicked()", self.onBuild)
+        self.rollSpin.connect("valueChanged(int)", self.onRoll)
+        self.speedSpin.connect("valueChanged(double)", self.onSpeed)
+        self.depthButton.connect("clicked()", lambda: self._do(lambda sc: sc.set_depth(self.depthSpin.value)))
+        self.insertButton.connect("clicked()", lambda: self._do(lambda sc: sc.insert()))
+        self.withdrawButton.connect("clicked()", lambda: self._do(lambda sc: sc.withdraw()))
+        self.runButton.connect("toggled(bool)", self.onPauseToggled)
+        self.resetButton.connect("clicked()", lambda: self._do(lambda sc: sc.reset()))
+        self.cleanupButton.connect("clicked()", self.onCleanup)
+        self.particlesCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.show_particles(v), quiet=True))
+        self.surfaces3dCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.show_surfaces_3d(v), quiet=True))
+        self.dispCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.color_by("displacement" if v else "segment"), quiet=True))
+        self.plotButton.connect("clicked()", lambda: self._do(lambda sc: sc.plot_forces()))
+        self.punctureButton.connect("clicked()", self.onPunctures)
+        self.rasRadio.connect("toggled(bool)", lambda v: self.onTargetType())
+        self.markupSelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda n: self.placeWidget.setCurrentNode(n))
+        self.centroidButton.connect("clicked()", lambda: self.fillCentroid(quiet=False))
+        self.segSelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda n: self.fillCentroid(quiet=True, only_if_unset=True))
+        self.rasWidget.connect("coordinatesChanged(double*)", lambda *a: setattr(self, "_rasEdited", True))
+        self.onTargetType()
+        self._updateButtons()
+
+    # ---------- helpers ----------
+    def _do(self, fn, quiet=False):
+        sc = self.logic.scene
+        if sc is None:
+            if not quiet:
+                slicer.util.warningDisplay("Build the simulation first.")
+            return
+        fn(sc)
+        self._updateButtons()
+
+    def _updateButtons(self):
+        built = self.logic.scene is not None
+        for w in (self.rollSpin, self.speedSpin, self.depthSpin, self.depthButton, self.insertButton,
+                  self.withdrawButton, self.runButton, self.resetButton, self.cleanupButton,
+                  self.plotButton, self.punctureButton):
+            w.enabled = built
+        if built:
+            running = self.logic.scene.is_running()
+            self.runButton.blockSignals(True)
+            self.runButton.checked = not running
+            self.runButton.text = "Resume" if not running else "Pause"
+            self.runButton.blockSignals(False)
+
+    # ---------- slots ----------
+    def onBuild(self):
+        from ProstateNeedleSimLib import check_slicertissue_path
+        seg = self.segSelector.currentNode()
+        if seg is None:
+            slicer.util.errorDisplay("Select a segmentation."); return
+        err = check_slicertissue_path(self.tissuePath.currentPath)
+        if err:
+            slicer.util.errorDisplay(f"SlicerTissue folder: {err}"); return
+        if not os.path.isfile(self.configPath.currentPath):
+            slicer.util.errorDisplay("Configuration file not found."); return
+        s = qt.QSettings()
+        s.setValue(f"{SETTINGS}/SlicerTissuePath", self.tissuePath.currentPath)
+        s.setValue(f"{SETTINGS}/ConfigPath", self.configPath.currentPath)
+        try:
+            ensure_dependencies()
+        except ImportError as e:
+            slicer.util.errorDisplay(str(e)); return
+        target = self._guiTarget()
+        if target is None:
+            return
+        self.statusLabel.text = "Building... (Slicer is busy for a few seconds)"
+        slicer.app.processEvents()
+        with slicer.util.tryWithErrorDisplay("Could not build the simulation.", waitCursor=True):
+            sc = self.logic.build(
+                seg, self.configPath.currentPath, self.tissuePath.currentPath,
+                dx_mm=self.dxSpin.value or None, solver=self.solverCombo.currentData,
+                needle_model=self.needleModelCombo.currentData, target_ras=target,
+                status_callback=self.onStatus, log=print,
+                surfaces_in_3d=self.surfaces3dCheck.checked)
+            self.rollSpin.blockSignals(True); self.rollSpin.value = int(round(sc.needle.bevel_deg)); self.rollSpin.blockSignals(False)
+            self.onRoll(self.rollSpin.value, apply=False)
+            self.speedSpin.blockSignals(True); self.speedSpin.value = sc.needle.vmax * 1000.0; self.speedSpin.blockSignals(False)
+            self.depthSpin.value = round(sc.target_depth(), 1)
+            sc.show_particles(self.particlesCheck.checked)
+            m = sc.model
+            self.modelSummary.text = (f"{self.solverCombo.currentText}, needle: {self.needleModelCombo.currentText}. "
+                                      f"{m.n} particles, grid {m.n_grid}^3 at {m.dx_mm:g} mm, on {sc.device}. "
+                                      f"Segmentation: {seg.GetName()}.")
+            self.rasWidget.blockSignals(True)
+            self.rasWidget.coordinates = ",".join(f"{v:.1f}" for v in sc.target_tracker.reference_position())
+            self.rasWidget.blockSignals(False)
+            self._showTarget(sc.status())
+            sc.start()
+            self.tabs.setCurrentIndex(self.runTabIndex)
+        self._updateButtons()
+
+    # ---------- target ----------
+    def onTargetType(self):
+        ras = self.rasRadio.checked
+        self.rasWidget.enabled = ras
+        self.centroidButton.enabled = ras
+        self.markupSelector.enabled = not ras
+        self.placeWidget.enabled = not ras
+
+    def _guiTarget(self):
+        """Active target (RAS mm), or None (with a message) if the markup point is missing."""
+        if self.rasRadio.checked:
+            return [float(v) for v in self.rasWidget.coordinates.split(",")]
+        node = self.markupSelector.currentNode()
+        if node is None or node.GetNumberOfDefinedControlPoints() < 1:
+            slicer.util.warningDisplay("Target type is 'Markup point': select a point list and place a point first.")
+            return None
+        p = [0.0, 0.0, 0.0]
+        node.GetNthControlPointPositionWorld(0, p)
+        return p
+
+    def fillCentroid(self, quiet=False, only_if_unset=False):
+        """Fill the RAS fields with the configuration's default target (segment centroid + offset)."""
+        if only_if_unset and self._rasEdited:
+            return
+        seg = self.segSelector.currentNode()
+        if seg is None or not os.path.isfile(self.configPath.currentPath):
+            if not quiet:
+                slicer.util.warningDisplay("Select a segmentation (and a configuration file) first.")
+            return
+        try:
+            c = self.logic.default_target(seg, self.configPath.currentPath)
+        except Exception as e:
+            if not quiet:
+                slicer.util.warningDisplay(f"Could not compute the default target: {e}")
+            return
+        self.rasWidget.blockSignals(True)
+        self.rasWidget.coordinates = ",".join(f"{v:.1f}" for v in c)
+        self.rasWidget.blockSignals(False)
+        self._rasEdited = False
+
+    def _showTarget(self, s):
+        t, r = s["target_ras"], s["target_ref_ras"]
+        where = s["target_structure"] or "no tissue (fixed point)"
+        lock = "  [locked: needle inserted]" if s["target_locked"] else ""
+        self.targetRunReadout.text = (f"Target in {where}: planned R {r[0]:.1f}, A {r[1]:.1f}, S {r[2]:.1f}; "
+                                      f"now R {t[0]:.1f}, A {t[1]:.1f}, S {t[2]:.1f} (moved {s['target_moved_mm']:.2f} mm). "
+                                      f"Planned depth {s['planned_depth_mm']:.1f} mm.{lock}")
+        self.targetReadout.text = (f"Target in {where}.\n"
+                                   f"Planned (undeformed): R {r[0]:.1f}, A {r[1]:.1f}, S {r[2]:.1f} mm\n"
+                                   f"Now: R {t[0]:.1f}, A {t[1]:.1f}, S {t[2]:.1f} mm (moved {s['target_moved_mm']:.2f} mm)\n"
+                                   f"Entry R {s['entry_ras'][0]:.1f}, A {s['entry_ras'][1]:.1f}, S {s['entry_ras'][2]:.1f}; "
+                                   f"planned depth {s['planned_depth_mm']:.1f} mm.{lock}")
+
+    def onRoll(self, value, apply=True):
+        oclock = (value / 30.0) % 12 or 12
+        self.rollLabel.text = f"{oclock:.1f} o'clock"
+        if apply:
+            self._do(lambda sc: sc.set_roll(value), quiet=True)
+
+    def onSpeed(self, value):
+        self._do(lambda sc: sc.set_speed(value), quiet=True)
+
+    def onPauseToggled(self, paused):
+        self._do(lambda sc: sc.stop() if paused else sc.start())
+
+    def onCleanup(self):
+        self.logic.cleanup()
+        self.statusLabel.text = "Not built."
+        self.targetReadout.text = "Current target: (build first)"
+        self.modelSummary.text = "Nothing built yet: use the Setup tab."
+        self.targetRunReadout.text = ""
+        self.tabs.setCurrentIndex(0)
+        self._updateButtons()
+
+    def onPunctures(self):
+        sc = self.logic.scene
+        if sc is None:
+            return
+        ev = sc.punctures()
+        text = "\n".join(f"{t * 1e3:7.1f} ms   depth {d:6.1f} mm   {n}   {f:.2f} N" for t, d, n, f in ev) or "No punctures yet."
+        slicer.util.infoDisplay(text, windowTitle="Punctures")
+
+    def onStatus(self, s):
+        self.statusLabel.text = (
+            f"{'Running' if s['running'] else 'Paused'}  |  simulated time {s['time_ms']:.0f} ms  |  {s['ms_per_step']:.1f} ms/step\n"
+            f"Depth {s['depth_mm']:.1f} / {s['planned_depth_mm']:.1f} mm (planned)  |  tip: {s['tip_mode']} in {s['tip_structure']}\n"
+            f"Tip force {s['tip_force_N']:.2f} N  |  friction {s['friction_N']:.2f} N  |  punctures {s['punctures']}\n"
+            f"Tip deflection {s['deflection_mm']:.2f} mm  |  to target {s['to_target_mm']:.1f} mm "
+            f"(lateral {s['lateral_error_mm']:.2f} mm)  |  target moved {s['target_moved_mm']:.2f} mm\n"
+            f"Roll {s['roll_deg']:.0f} deg  |  speed {s['speed_mm_s']:.0f} mm/s")
+        self._showTarget(s)
+
+    def cleanup(self):
+        self.logic.cleanup()
+
+    def enter(self):
+        self._updateButtons()
+
+
+class ProstateNeedleSimLogic(ScriptedLoadableModuleLogic):
+    def __init__(self):
+        ScriptedLoadableModuleLogic.__init__(self)
+        self.scene = None
+
+    def build(self, seg_node, config_path, slicertissue_path, **kw):
+        import ProstateNeedleSimLib
+        from ProstateNeedleSimLib import scene as scene_mod
+        if self.scene is not None:
+            self.cleanup()
+        # pick up code edits without restarting Slicer
+        for mod in ("seg_io", "anatomy", "needle", "tracking", "slicertissue", "solvers.mpm_explicit", "solvers"):
+            importlib.reload(importlib.import_module(f"ProstateNeedleSimLib.{mod}"))
+        importlib.reload(ProstateNeedleSimLib)
+        importlib.reload(scene_mod)
+        self.scene = scene_mod.SimulationScene(seg_node, config_path, slicertissue_path, **kw)
+        slicer.prostateNeedleSim = self.scene      # console access: slicer.prostateNeedleSim.insert() ...
+        return self.scene
+
+    def default_target(self, seg_node, config_path):
+        """Default target from the configuration (centroid of its segment + offset), RAS mm,
+        computed from the segmentation voxels (no simulation needed)."""
+        import json, tempfile
+        import numpy as np
+        from ProstateNeedleSimLib import read_seg_nrrd
+        from ProstateNeedleSimLib.scene import write_segmentation
+        cfg = json.load(open(config_path)).get("needle", {}).get("default_target", {"segment": "prostate", "offset_mm": [0, 0, 0]})
+        tmp = os.path.join(tempfile.gettempdir(), "ProstateNeedleSim_centroid.seg.nrrd")
+        write_segmentation(seg_node, tmp)
+        data, ijk2lps, segs = read_seg_nrrd(tmp)
+        s = next((s for s in segs if cfg.get("segment", "prostate").lower() in s["name"].lower()), None)
+        if s is None:
+            raise ValueError(f"no segment named like '{cfg.get('segment')}'")
+        ijk = np.argwhere(data[s["layer"]] == s["value"]).mean(0)
+        lps = ijk2lps[:3, :3] @ ijk + ijk2lps[:3, 3]
+        return np.array([-lps[0], -lps[1], lps[2]]) + np.asarray(cfg.get("offset_mm", [0, 0, 0]), float)
+
+    def cleanup(self):
+        if self.scene is not None:
+            self.scene.cleanup()
+            self.scene = None
+
+
+class ProstateNeedleSimTest(ScriptedLoadableModuleTest):
+    def runTest(self):
+        self.setUp()
+        self.test_registries()
+
+    def setUp(self):
+        slicer.mrmlScene.Clear()
+
+    def test_registries(self):
+        from ProstateNeedleSimLib import SOLVERS, NEEDLE_MODELS, Needle
+        import numpy as np
+        self.assertIn("mpm_explicit", SOLVERS)
+        self.assertIn("flexible", NEEDLE_MODELS)
+        nd = Needle({}, [0, 0, 0], [0, 0, 1])
+        z = nd.beam.nodes(0.1)
+        w, _ = nd.beam.solve(z, np.zeros(len(z)), np.zeros((len(z), 2)), np.array([0.3, 0.0]))
+        self.assertAlmostEqual(w[-1, 0], 0.3 * 0.1 ** 3 / (3 * nd.EI), places=6)
+        self.delayDisplay("ProstateNeedleSim core checks passed")
