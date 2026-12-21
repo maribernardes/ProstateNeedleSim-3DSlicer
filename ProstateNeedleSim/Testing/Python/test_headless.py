@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--dx", type=float, default=8.0)
     ap.add_argument("--solver", default="mpm_explicit")
     ap.add_argument("--quick", action="store_true", help="skip the insertion test")
+    ap.add_argument("--device", default="cpu", help="Warp device, e.g. cpu or cuda:0")
     a = ap.parse_args()
     results = []
 
@@ -50,7 +51,7 @@ def main():
     wp.init()
     t = time.time()
     model = P.PelvisModel(a.seg, a.config, dx_mm=a.dx, log=lambda *x: None)
-    sim = P.create_solver(a.solver, model, a.slicertissue, device="cpu")
+    sim = P.create_solver(a.solver, model, a.slicertissue, device=a.device)
     print(f"       built in {time.time() - t:.1f} s: {model.n} particles, grid {model.n_grid}^3, dt {sim.dt * 1e6:.0f} us")
     sim.step(300)
     u = np.linalg.norm(sim.displacement_mm(), axis=1)
