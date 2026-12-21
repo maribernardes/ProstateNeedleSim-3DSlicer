@@ -219,7 +219,8 @@ class SimulationScene:
         self.needle.vmax = float(mm_s) / 1000.0
 
     def set_roll(self, deg):
-        """Sharp point at 0 = 12 o'clock (anterior), clockwise seen from the operator."""
+        """Tip orientation alpha (Ma et al. 2025): bevel face at 0 = 12 o'clock (anterior), clockwise
+        seen from the operator; the sharp point is at alpha + 180."""
         self.needle.bevel_deg = float(deg) % 360.0
 
     def insert(self, depth_mm=None, speed_mm_s=None):

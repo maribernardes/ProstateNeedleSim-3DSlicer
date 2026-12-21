@@ -391,9 +391,9 @@
     "element_mm": 2.5,
     "_element_note": "beam element length (clamped at the template, free at the tip)",
     "bevel_lateral_ratio": 0.2,
-    "bevel_angle_deg": 0.0,
+    "bevel_angle_deg": 180.0,
     "bevel_deflection": "toward_point",
-    "_bevel_note": "bevel_angle_deg = needle roll: sharp point at 0 = 12 o'clock (anterior), clockwise as seen from the operator looking toward the tip (90 = 3 o'clock = patient left). Lateral tip force = bevel_lateral_ratio (PLACEHOLDER) x axial tip force, toward the sharp point ('toward_point', away from the bevel face) or 'toward_face'.",
+    "_bevel_note": "bevel_angle_deg = needle roll = tip orientation alpha of Ma et al. (IEEE EMBC 2025): direction the bevel FACE looks, 0 = 12 o'clock (anterior), clockwise as seen from the operator looking toward the tip (90 = 3 o'clock = patient left); the sharp point is at alpha + 180. Default 180 = face posterior, sharp point anterior (the orientation used for the force calibration). Lateral tip force = bevel_lateral_ratio (PLACEHOLDER) x axial tip force, toward the sharp point ('toward_point', away from the bevel face) or 'toward_face'.",
     "default_target": {
       "segment": "prostate",
       "offset_mm": [

@@ -2,9 +2,10 @@
 
     python scripts/run_insertion.py --seg "<segmentation.seg.nrrd>" --slicertissue "<SlicerTissue folder>"
         [--config <json>] [--dx 5] [--device auto|cpu|cuda:0] [--solver mpm_explicit] [--needle-model flexible]
-        [--target R A S] [--roll 0] [--speed 50] [--depth <mm>] [--out insertion.csv]
+        [--target R A S] [--roll 180] [--speed 50] [--depth <mm>] [--out insertion.csv]
 
-Defaults come from the configuration: target = prostate centroid, roll 0 (12 o'clock),
+Defaults come from the configuration: target = prostate centroid, roll 180 (bevel face
+posterior, sharp point anterior; see README),
 50 mm/s, entry just outside the skin on the I-S line through the target. Device auto = CUDA GPU if
 available, else CPU; dx = the config default for that device (8 mm CPU, 3 mm GPU).
 """

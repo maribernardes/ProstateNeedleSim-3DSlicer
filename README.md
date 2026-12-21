@@ -42,7 +42,7 @@ The module has two tabs. **1. Setup** holds the configuration: Inputs, Target, M
    - Grid spacing: auto = the configuration's default for the device (8 mm on CPU, 3 mm on GPU). With fascia and skin, the full model has ~157k particles at 8 mm and ~641k at 5 mm. On a 2-core CPU that is ~50 ms vs ~250 ms per step, i.e. ~9 min vs ~75 min per 95 mm insertion at 50 mm/s. Use an NVIDIA GPU for fine grids.
    - Press **Build simulation**. The current state of the segmentation node is used; it does not need to be saved.
 4. **Needle** (Run)
-   - Roll: 0° = the bevel's sharp point at 12 o'clock (anterior), clockwise as seen by the operator (90° = 3 o'clock = patient left).
+   - Roll (tip orientation α, as defined by Ma et al., IEEE EMBC 2025): the direction the bevel **face** looks. 0° = face at 12 o'clock (anterior), clockwise as seen by the operator (90° = 3 o'clock = patient left). The sharp point is opposite, at α + 180°. Default 180° (face posterior, point anterior).
    - Insertion speed.
    - **Insert to planned depth**, **Go to depth**, **Withdraw**. The planned depth is fixed when you press Insert (depth to the target at that moment); the needle does not follow the target as the tissue moves, so the tip-to-target error measures the targeting error.
 5. **Display** (Run)

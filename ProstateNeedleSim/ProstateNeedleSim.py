@@ -166,8 +166,10 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         form = qt.QFormLayout(box)
         self.rollSpin = qt.QSpinBox(); self.rollSpin.setRange(0, 359); self.rollSpin.setWrapping(True)
         self.rollSpin.setSuffix(" deg"); self.rollSpin.singleStep = 15
-        self.rollSpin.toolTip = "Bevel sharp point: 0 = 12 o'clock (anterior), clockwise as seen by the operator (90 = 3 o'clock = patient left)"
-        self.rollLabel = qt.QLabel("12 o'clock")
+        self.rollSpin.toolTip = ("Tip orientation alpha (Ma et al., IEEE EMBC 2025): direction the bevel face looks. "
+                                 "0 = 12 o'clock (anterior), clockwise as seen by the operator (90 = 3 o'clock = patient left). "
+                                 "The sharp point is opposite, at alpha + 180.")
+        self.rollLabel = qt.QLabel("")
         row = qt.QHBoxLayout(); row.addWidget(self.rollSpin); row.addWidget(self.rollLabel)
         form.addRow("Roll:", row)
         self.speedSpin = qt.QDoubleSpinBox(); self.speedSpin.setRange(1.0, 200.0); self.speedSpin.setSuffix(" mm/s")
@@ -361,8 +363,9 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
                                    f"planned depth {s['planned_depth_mm']:.1f} mm.{lock}")
 
     def onRoll(self, value, apply=True):
-        oclock = (value / 30.0) % 12 or 12
-        self.rollLabel.text = f"{oclock:.1f} o'clock"
+        face = (value / 30.0) % 12 or 12
+        point = ((value + 180) / 30.0) % 12 or 12
+        self.rollLabel.text = f"face {face:.1f}, point {point:.1f} o'clock"
         if apply:
             self._do(lambda sc: sc.set_roll(value), quiet=True)
 

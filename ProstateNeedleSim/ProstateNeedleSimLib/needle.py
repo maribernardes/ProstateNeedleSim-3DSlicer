@@ -60,10 +60,12 @@ class Needle:
     Behind the template the needle is straight; beyond it, it bends (NeedleBeam), clamped
     at the template. Steering: tip_cmd (RAS mm) sets the insertion depth along the axis,
     template_cmd / dir_cmd move or turn the template (rate-limited).
-    Roll (bevel_deg): orientation of the bevel's sharp point about the needle axis, as seen by
-    the operator looking along the needle toward the tip (from the perineum for an I->S
-    needle): 0 = 12 o'clock (anterior), increasing clockwise, so 90 = 3 o'clock (patient
-    left), 180 = 6 o'clock (posterior), 270 = 9 o'clock (patient right).
+    Roll (bevel_deg) = tip orientation alpha as defined by Ma et al. (IEEE EMBC 2025, Figs 2-3):
+    the direction the bevel FACE looks, about the needle axis, as seen by the operator looking
+    along the needle toward the tip (from the perineum for an I->S needle, i.e. an axial view
+    with R on the left and A up): 0 = 12 o'clock (face anterior), increasing clockwise, so
+    90 = 3 o'clock (face toward patient left). The sharp point is opposite the face, at
+    alpha + 180 (alpha 0 -> point posterior, 180 -> point anterior).
     Bevel force: lateral tip force = bevel_ratio x axial tip force, toward the sharp point
     ("toward_point", i.e. away from the bevel face) or the opposite ("toward_face"),
     set by cfg["bevel_deflection"].
@@ -106,12 +108,12 @@ class Needle:
     def point_dir(self):
         """Unit vector (RAS) from the needle axis toward the bevel's sharp point."""
         e1, e2 = self.basis()
-        a = np.radians(self.bevel_deg)
+        a = np.radians(self.bevel_deg + 180.0)          # point is opposite the face (alpha)
         return np.cos(a) * e1 + np.sin(a) * e2
 
     def bevel_dir(self):
         """Direction of the lateral bevel force on the needle: world vector and (e1, e2) components."""
-        a = np.radians(self.bevel_deg)
+        a = np.radians(self.bevel_deg + 180.0)          # sharp point direction
         sgn = -1.0 if self.cfg.get("bevel_deflection", "toward_point") == "toward_face" else 1.0
         e1, e2 = self.basis()
         c = sgn * np.array([np.cos(a), np.sin(a)])
