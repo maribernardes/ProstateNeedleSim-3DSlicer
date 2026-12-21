@@ -350,6 +350,11 @@ def make_simulator_class(mpm):
             self.cut_lab = np.array([float(cf.get(L["material"], cf.get("default", 0.2))) for L in model.labels])
             self.thresh_np = th
             self.k_contact = float(ncfg.get("contact_stiffness_N_per_mm", 0.5)) * 1000.0   # N/m
+            # lateral tip contact while pressing: the tip is tied to the tissue point it touched by a
+            # lateral spring (factor x k_contact; 0 = off), optionally Coulomb-capped at mu x axial force
+            self.k_tip_lat = float(ncfg.get("tip_lateral_stiffness_factor", 1.0)) * self.k_contact
+            mu = ncfg.get("tip_friction_coef")
+            self.mu_tip = None if mu is None else float(mu)
             # size scale s of the tip contact region (cylinder radius 1.5 s, 0.5 s behind to 1.5 s ahead
             # of the tip): fixed in mm so the tissue's resistance to the tip does not change with the grid;
             # null = particle spacing (grid-dependent, the behaviour of the 8 mm calibration, where s = 4 mm)
@@ -424,6 +429,9 @@ def make_simulator_class(mpm):
             self.on_shaft.zero_(); self.needle_imp.zero_()
             self.captured.zero_(); self.offset.zero_(); self.s0.zero_(); self.Wn.zero_()
             self._F_tip_axial = 0.0
+            self._tip_lat = None      # (k N/m, target lateral tip position (e1, e2) m) while pressing
+            self._a0 = None           # tip position relative to the pressed tissue's centroid at touch (m)
+            self.tip_lat_force = np.zeros(3)   # lateral tissue force on the needle tip (N, RAS)
             self.tip_mode, self.tip_label = "free", -1
             self._z_cut_mm = 0.0      # deepest tip depth reached while not pressing (end of the cut track)
             self._tip_imp_acc = 0.0
@@ -471,10 +479,12 @@ def make_simulator_class(mpm):
                     gap = float(np.dot(cen - tip_sim, d))           # tissue centre ahead of the tip (m)
                     if self._g0 is None:
                         self._g0 = gap
+                        self._a0 = tip_sim - cen
                     pen = self._g0 - gap                            # tip advance relative to the tissue
                     F = self.k_contact * max(pen, 0.0)
                     if F > 0.0:
                         wp.launch(masked_push, dim=n, inputs=[self.v, self.contact, wp.vec3(*(d * (F * dt / M)))])
+                    self._press_lateral(nd, tip_sim, cen, F, M, n, dt)
                     if F > self.thresh_np[self.tip_label]:
                         self.events.append((self.time, nd.depth_mm(), self.model.labels[self.tip_label]["name"], F))
                         self.tip_mode = "cut"
@@ -487,6 +497,8 @@ def make_simulator_class(mpm):
                 if lab != self.tip_label:                           # crossed into another structure
                     self.tip_mode, self.tip_label = "press", lab
                     wp.copy(self.contact, self.tip_flag); self._g0 = None
+            if self.tip_mode != "press":
+                self._tip_lat = None; self._a0 = None; self.tip_lat_force = np.zeros(3)
             self._tip_imp_acc += F * dt
             self._F_tip_axial = F
             # bevel: lateral force on the needle tip; the opposite force goes to the tissue there
@@ -496,6 +508,36 @@ def make_simulator_class(mpm):
                 if M > 0.0:
                     wp.launch(masked_push, dim=n, inputs=[self.v, self.tip_flag,
                                                           wp.vec3(*(-bdir * nd.bevel_ratio * F * dt / M).astype(np.float32))])
+
+        def _press_lateral(self, nd, tip_sim, cen, F, M, n, dt):
+            """Lateral tip-tissue contact while pressing. The tip stays tied to the tissue point it
+            touched (anchor = pressed tissue centroid + offset at touch): a lateral spring between the
+            needle tip and the anchor. On the needle it enters the next beam solve implicitly (spring
+            on the tip node); the opposite force, from the current deflection, pushes the tissue.
+            With tip_friction_coef mu the spring force is capped at mu x axial force (the anchor
+            slides along the tissue)."""
+            if self.k_tip_lat <= 0.0 or self._a0 is None:
+                self._tip_lat = None
+                return
+            dax = nd.dir
+            e1, e2 = nd.basis()
+            ref = self.model.ras_to_sim(nd.ref_tip())
+            anchor = cen + self._a0
+            rel = tip_sim - anchor
+            rel = rel - np.dot(rel, dax) * dax                      # lateral tip offset from the anchor (m)
+            f = self.k_tip_lat * float(np.linalg.norm(rel))
+            if self.mu_tip is not None and f > self.mu_tip * F:      # slip: move the anchor toward the tip
+                keep = (self.mu_tip * F / f) if f > 0.0 else 0.0
+                shift = rel * (1.0 - keep)
+                self._a0 = self._a0 + shift
+                anchor = anchor + shift; rel = rel - shift
+            a_rel = anchor - ref
+            self._tip_lat = (self.k_tip_lat, np.array([np.dot(a_rel, e1), np.dot(a_rel, e2)]))
+            f_tissue = self.k_tip_lat * rel                          # needle pushes the tissue toward the tip
+            self.tip_lat_force = -f_tissue
+            if M > 0.0 and np.any(f_tissue != 0.0):
+                wp.launch(masked_push, dim=n, inputs=[self.v, self.contact,
+                                                      wp.vec3(*(f_tissue * dt / M).astype(np.float32))])
 
         def _needle_shaft(self, n, dt):
             nd = self.needle
@@ -518,6 +560,9 @@ def make_simulator_class(mpm):
             b2 = np.column_stack([B @ e1, B @ e2])
             _, bv = nd.bevel_dir()
             f_tip = bv * nd.bevel_ratio * self._F_tip_axial
+            if self._tip_lat is not None:                            # lateral tip contact (implicit)
+                kt, wt = self._tip_lat
+                K[-1] += kt; b2[-1] += kt * wt
             w, th = nd.beam.solve(z, K, b2, f_tip)
             nd.z, nd.w, nd.theta = z, w, th
             Wworld = np.zeros((self.nmax, 3), np.float32)

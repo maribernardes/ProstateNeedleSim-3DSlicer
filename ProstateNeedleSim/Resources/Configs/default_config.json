@@ -426,6 +426,9 @@
     "_axial_note": "axial stick-slip friction: each captured particle is tied to the needle by an axial spring (factor x lateral spring) capped at friction_N_per_mm (Coulomb); stick displacement before slip = cap / spring",
     "contact_stiffness_N_per_mm": 5.0,
     "_contact_note": "penalty spring between the tip and the tissue it presses on, before puncture",
+    "tip_lateral_stiffness_factor": 0.0,
+    "tip_friction_coef": null,
+    "_tip_lateral_note": "lateral tip contact while pressing (before puncture): the tip is tied to the tissue point it touched by a lateral spring = factor x contact_stiffness (0 = off: no lateral tip support, the behaviour before Dec 2026). tip_friction_coef mu: lateral force capped at mu x axial tip force, beyond which the tip slides on the tissue; null = no slip. OFF by default until calibrated with the guide gap: with factor 1 (stick), 8 mm max force in the prostate rises 11.7 -> 14.4 N and the 3 mm skin puncture moves 32 -> 50 mm (peak press force 13.7 N, just under the 14 N threshold).",
     "puncture_force_N": {
       "default": 2.0,
       "fascia": 0.5,
