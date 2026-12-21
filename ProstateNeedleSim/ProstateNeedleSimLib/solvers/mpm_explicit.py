@@ -151,7 +151,7 @@ def make_simulator_class(mpm):
     def shaft_accumulate(x: wp.array(dtype=wp.vec3), v: wp.array(dtype=wp.vec3), m_p: wp.array(dtype=float),
                          fixed: wp.array(dtype=int), label: wp.array(dtype=int), captured: wp.array(dtype=int),
                          offset: wp.array(dtype=wp.vec3), s0: wp.array(dtype=float), T: wp.vec3, d: wp.vec3,
-                         depth: float, ds: float, n: int,
+                         depth: float, zcap: float, ds: float, n: int,
                          W: wp.array(dtype=wp.vec3), r_cap: float, klab: wp.array(dtype=float),
                          fmax_lab: wp.array(dtype=float), kax_f: float, dt: float,
                          Kn: wp.array(dtype=float), Bn: wp.array(dtype=wp.vec3), imp: wp.array(dtype=float)):
@@ -161,7 +161,9 @@ def make_simulator_class(mpm):
         spring stiffness and targets are summed onto the two nearest beam nodes. Axial
         stick-slip friction is applied here too (imp[1]): each captured particle is tied to the
         needle point where it was captured by an axial spring (stick) whose force is capped at the
-        Coulomb limit; beyond it the tie point slides along the needle (slip)."""
+        Coulomb limit; beyond it the tie point slides along the needle (slip).
+        New captures only up to zcap, the depth the tip has reached while not pressing: the shaft
+        touches the track the tip cut, not tissue tented ahead of the tip before puncture."""
         p = wp.tid()
         if fixed[p] != 0:
             return
@@ -173,6 +175,8 @@ def make_simulator_class(mpm):
         lat = rel - z * d
         wz = beam_interp(W, z, ds, depth, n)
         if captured[p] == 0:
+            if z > zcap:
+                return
             perp = lat - wz
             if wp.length(perp) >= r_cap:
                 return
@@ -341,11 +345,16 @@ def make_simulator_class(mpm):
                 self.step_imp = wp.zeros(2, dtype=float)
             self.needle = None
             ncfg = model.cfg.get("needle", {})
-            th, fm, kl, self.r_cap_mm, self.tip_len_mm = needle_label_params(model, ncfg)
+            th, fm, kl, self.r_cap_mm = needle_label_params(model, ncfg)
             cf = ncfg.get("cutting_force_N", {})
             self.cut_lab = np.array([float(cf.get(L["material"], cf.get("default", 0.2))) for L in model.labels])
             self.thresh_np = th
             self.k_contact = float(ncfg.get("contact_stiffness_N_per_mm", 0.5)) * 1000.0   # N/m
+            # size scale s of the tip contact region (cylinder radius 1.5 s, 0.5 s behind to 1.5 s ahead
+            # of the tip): fixed in mm so the tissue's resistance to the tip does not change with the grid;
+            # null = particle spacing (grid-dependent, the behaviour of the 8 mm calibration, where s = 4 mm)
+            ts = ncfg.get("tip_region_scale_mm")
+            self.tip_scale_mm = float(ts) if ts else float(model.h_mm)
             nmax = int(np.ceil(float(ncfg.get("length_mm", 200.0)) / float(ncfg.get("element_mm", 2.5)))) + 3
             with wp.ScopedDevice(self.device):
                 self.fmax_lab = A(fm, float); self.klab = A(kl, float)
@@ -416,6 +425,7 @@ def make_simulator_class(mpm):
             self.captured.zero_(); self.offset.zero_(); self.s0.zero_(); self.Wn.zero_()
             self._F_tip_axial = 0.0
             self.tip_mode, self.tip_label = "free", -1
+            self._z_cut_mm = 0.0      # deepest tip depth reached while not pressing (end of the cut track)
             self._tip_imp_acc = 0.0
             self._no_contact = 0
             # steps the needle needs to travel one particle spacing at full speed
@@ -430,8 +440,8 @@ def make_simulator_class(mpm):
             self._vax = vna
             d = nd.tip_dir().astype(np.float32)                    # tip acts along the bent tip direction
             tip_sim = self.model.ras_to_sim(nd.tip)
-            h = self.model.h_mm / 1000.0
-            r, back, front = 1.5 * h, 0.5 * h, 1.5 * h
+            s = self.tip_scale_mm / 1000.0
+            r, back, front = 1.5 * s, 0.5 * s, 1.5 * s
             self.tip_counts.zero_(); self.tip_msum.zero_()
             wp.launch(tip_region, dim=n, inputs=[self.x, self.m_p, self.fixed, self.label_d, wp.vec3(*tip_sim),
                                                  wp.vec3(*d), r, back, front, self.tip_flag, self.tip_counts, self.tip_msum])
@@ -447,6 +457,8 @@ def make_simulator_class(mpm):
                 wp.copy(self.contact, self.tip_flag)
                 self._g0 = None
             self.mode_log.append((self.time, self.tip_mode, self.tip_label))
+            if self.tip_mode != "press":
+                self._z_cut_mm = max(self._z_cut_mm, nd.depth)
             F = 0.0
             if self.tip_mode == "press":
                 self.c_acc.zero_(); self.c_macc.zero_()
@@ -494,7 +506,8 @@ def make_simulator_class(mpm):
             self.Kn.zero_(); self.Bn.zero_()
             wp.launch(shaft_accumulate, dim=n,
                       inputs=[self.x, self.v, self.m_p, self.fixed, self.label_d, self.captured, self.offset, self.s0,
-                              wp.vec3(*T), wp.vec3(*d), depth_m, ds, nn, self.Wn, self.r_cap_mm / 1000.0,
+                              wp.vec3(*T), wp.vec3(*d), depth_m, min(depth_m, self._z_cut_mm / 1000.0), ds, nn,
+                              self.Wn, self.r_cap_mm / 1000.0,
                               self.klab, self.fmax_lab, self.kax_f, dt,
                               self.Kn, self.Bn, self.needle_imp])
             if nn < 2:

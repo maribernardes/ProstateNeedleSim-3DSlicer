@@ -14,7 +14,7 @@ The tissue mechanics uses kernels from **SlicerTissue** by Steve Pieper (<https:
 - 3D Slicer with Python ≥ 3.11 (check in the Python console: `import sys; sys.version`).
 - A local clone of SlicerTissue: `git clone https://github.com/pieper/SlicerTissue.git`
 - Python packages `warp-lang` and `scipy`. The module offers to install them on first build.
-- A GPU is optional. NVIDIA Warp runs on CUDA GPUs; otherwise (e.g. macOS) it uses the CPU.
+- A GPU is optional. NVIDIA Warp runs on CUDA GPUs; otherwise (e.g. macOS) it uses the CPU. See "CPU and GPU".
 
 ## Install (development)
 
@@ -39,7 +39,7 @@ The module has two tabs. **1. Setup** holds the configuration: Inputs, Target, M
 3. **Model** (Setup)
    - Tissue model: choose from the solver registry.
    - Needle model: flexible or rigid.
-   - Grid spacing: auto = 8 mm on CPU, 3 mm on GPU. With fascia and skin, the full model has ~157k particles at 8 mm and ~641k at 5 mm. On a 2-core CPU that is ~50 ms vs ~250 ms per step, i.e. ~9 min vs ~75 min per 95 mm insertion at 50 mm/s. Use an NVIDIA GPU for fine grids.
+   - Grid spacing: auto = the configuration's default for the device (8 mm on CPU, 3 mm on GPU). With fascia and skin, the full model has ~157k particles at 8 mm and ~641k at 5 mm. On a 2-core CPU that is ~50 ms vs ~250 ms per step, i.e. ~9 min vs ~75 min per 95 mm insertion at 50 mm/s. Use an NVIDIA GPU for fine grids.
    - Press **Build simulation**. The current state of the segmentation node is used; it does not need to be saved.
 4. **Needle** (Run)
    - Roll: 0° = the bevel's sharp point at 12 o'clock (anterior), clockwise as seen by the operator (90° = 3 o'clock = patient left).
@@ -61,6 +61,7 @@ ProstateNeedleSim-3DSlicer/
   ProstateNeedleSim/                  scripted module
     ProstateNeedleSim.py              module GUI, logic, Slicer test
     ProstateNeedleSimLib/             simulation core (no Slicer dependency except scene.py)
+      config.py                       device (auto CPU/CUDA), grid spacing, per-grid parameter profiles
       seg_io.py                       .seg.nrrd reader (numpy)
       anatomy.py                      PelvisModel: particles, materials, bone surface, anchors
       needle.py                       Needle (flexible beam through a template, bevel), NEEDLE_MODELS
@@ -74,6 +75,20 @@ ProstateNeedleSim-3DSlicer/
   scripts/run_insertion.py            headless insertion run -> force log CSV
 ```
 
+## CPU and GPU
+
+The same code and configuration run on both kinds of machine; nothing needs editing.
+
+| | CPU (e.g. macOS) | NVIDIA GPU |
+|---|---|---|
+| Device (auto) | `cpu` | `cuda:0` |
+| Default grid | 8 mm: prototyping | 3 mm: refined model |
+| 8 mm insertion, 111 mm | ~11 min (2-core CPU) | ~11 s (RTX 4090) |
+
+- The device is chosen automatically: a CUDA GPU if Warp finds one, otherwise the CPU. Override it with `--device cpu|cuda:0` in the scripts or the `PNS_DEVICE` environment variable (also read inside Slicer).
+- The grid spacing defaults to `resolution.default_dx_mm` in the configuration, per device. Override it with the *Grid spacing* box, `--dx`, or `PNS_DX_MM`.
+- Needle puncture and contact forces act over about one particle spacing, so they depend on the grid. The configuration keeps a parameter **profile per grid spacing** (`resolution.profiles`). Its `overrides` are merged over the base values when the model is built. The base values are the 8 mm calibration. The 3 mm profile is not marked calibrated yet: on an off-centre path the skin punctures later than on the 8 mm grid (see "Calibration"). A grid with no profile, or an uncalibrated one, gives a warning at build.
+
 ## Adding a model
 
 - **Tissue solver:** add a module in `solvers/` exposing the interface documented in `solvers/__init__.py`, and register it in `SOLVERS`. It then appears in the *Tissue model* list.
@@ -83,7 +98,7 @@ ProstateNeedleSim-3DSlicer/
 ## Headless use
 
 ```
-python ProstateNeedleSim/Testing/Python/test_headless.py --seg <seg.nrrd> --slicertissue <SlicerTissue>
+python ProstateNeedleSim/Testing/Python/test_headless.py --seg <seg.nrrd> --slicertissue <SlicerTissue> [--device cpu] [--dx 8]
 python scripts/run_insertion.py --seg <seg.nrrd> --slicertissue <SlicerTissue> --roll 90 --speed 20 --out run.csv
 ```
 
@@ -94,7 +109,7 @@ python scripts/run_insertion.py --seg <seg.nrrd> --slicertissue <SlicerTissue> -
 
 ## Calibration
 
-The default configuration (`Resources/Configs/default_config.json`) was calibrated on the 8 mm grid, with the default target (prostate centroid), roll 0° and 50 mm/s.
+The default configuration (`Resources/Configs/default_config.json`) was calibrated on the 8 mm grid (its base values; see "CPU and GPU" for per-grid profiles), with the default target (prostate centroid), roll 0° and 50 mm/s.
 
 | Quantity | Model | Reference |
 |---|---|---|
@@ -105,7 +120,9 @@ The default configuration (`Resources/Configs/default_config.json`) was calibrat
 | Fascia (filler) E | 20 kPa | fat 18–24 kPa (breast fat; Krouskop et al. 1998), used as a proxy |
 | Bevel deflection | toward the sharp point | net transverse load on the bevel face (Misra et al. 2010, Fig. 1) |
 
-The skin puncture threshold (14 N) sets the first peak. Shaft friction sets the rise inside the perineum and prostate. Other per-structure puncture thresholds (muscle 3 N, membrane 4 N, prostate capsule 3 N) and cutting forces are **not individually calibrated**: Podder et al. report only the two maxima. Puncture and contact values depend on the grid spacing, so re-check them when changing dx.
+The skin puncture threshold (14 N) sets the first peak. Shaft friction sets the rise inside the perineum and prostate. Other per-structure puncture thresholds (muscle 3 N, membrane 4 N, prostate capsule 3 N) and cutting forces are **not individually calibrated**: Podder et al. report only the two maxima. The tip contact region (`tip_region_scale_mm`) and the shaft capture radius (`capture_radius_mm`) are fixed at 4 mm, the particle spacing of the 8 mm calibration. When they followed the particle spacing, the tissue's resistance to the tip scaled with it: on a 3 mm grid the skin indented 82 mm before puncture and the forces overshot (24 N before, 16 N in the prostate). With fixed sizes the 3 mm grid gives 14.0 N and 13.0 N (skin punctured at 32 mm). Re-check the forces when changing dx.
+
+The shaft couples only to tissue along the track the tip has cut: new tissue is captured only up to the deepest point the tip reached while not pressing. Before this, tissue tented ahead of the tip was captured on fine grids and dragged forward by friction, so the tip could not puncture and the bevel bent the needle up to 10 mm. With the change the 8 mm results are 13.9 N before and 11.7 N in the prostate (previously 14.1 and 10.4 N).
 
 References:
 - Podder TK, Sherman J, Fuller D, Messing EM, Rubens DJ, Strang JG, Brasacchio RA, Yu Y. "In-vivo measurement of surgical needle intervention parameters: a pilot study." Proc. 28th IEEE EMBS Annual International Conference, 2006, pp. 3652–3655.

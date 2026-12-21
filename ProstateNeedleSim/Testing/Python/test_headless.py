@@ -1,7 +1,10 @@
 """Headless checks of the ProstateNeedleSim core (no Slicer needed).
 
     python test_headless.py --seg "<segmentation.seg.nrrd>" --slicertissue "<SlicerTissue folder>"
-                            [--config <config.json>] [--dx 5] [--solver mpm_explicit] [--quick]
+                            [--config <config.json>] [--dx 5] [--solver mpm_explicit] [--device cuda:0] [--quick]
+
+Defaults: device auto (CUDA GPU if available, else CPU); dx = the config default for that device
+(8 mm CPU, 3 mm GPU). Use --dx 8 for a quick check on a GPU machine.
 
 Checks
   1. needle beam vs. cantilever formula F L^3 / (3 E I)
@@ -30,8 +33,9 @@ def main():
     ap.add_argument("--seg", required=True)
     ap.add_argument("--slicertissue", required=True)
     ap.add_argument("--config", default=DEFAULT_CONFIG)
-    ap.add_argument("--dx", type=float, default=8.0)
+    ap.add_argument("--dx", type=float, default=None, help="grid spacing mm (default: per device, from the config)")
     ap.add_argument("--solver", default="mpm_explicit")
+    ap.add_argument("--device", default="auto", help="auto (default), cpu or cuda:0")
     ap.add_argument("--quick", action="store_true", help="skip the insertion test")
     a = ap.parse_args()
     results = []
@@ -49,9 +53,12 @@ def main():
     wp.config.quiet = True
     wp.init()
     t = time.time()
-    model = P.PelvisModel(a.seg, a.config, dx_mm=a.dx, log=lambda *x: None)
-    sim = P.create_solver(a.solver, model, a.slicertissue, device="cpu")
-    print(f"       built in {time.time() - t:.1f} s: {model.n} particles, grid {model.n_grid}^3, dt {sim.dt * 1e6:.0f} us")
+    cfg, device, dx, warn = P.load_config(a.config, dx_mm=a.dx, device=a.device)
+    if warn:
+        print(f"       WARNING: {warn}")
+    model = P.PelvisModel(a.seg, cfg, dx_mm=dx, log=lambda *x: None)
+    sim = P.create_solver(a.solver, model, a.slicertissue, device=device)
+    print(f"       built in {time.time() - t:.1f} s: {model.n} particles, grid {model.n_grid}^3, dt {sim.dt * 1e6:.0f} us, dx {dx:g} mm, device {device}")
     sim.step(300)
     u = np.linalg.norm(sim.displacement_mm(), axis=1)
     results.append(check("rest stability", u.max() < 0.01 and not np.isnan(u).any(),

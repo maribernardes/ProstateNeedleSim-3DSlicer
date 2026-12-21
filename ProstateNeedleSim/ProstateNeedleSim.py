@@ -42,6 +42,21 @@ class ProstateNeedleSim(ScriptedLoadableModule):
 
 
 class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
+    @staticmethod
+    def _initialSlicerTissuePath(saved):
+        """The saved path if it is a usable SlicerTissue checkout; otherwise a 'SlicerTissue' folder
+        next to this repository (development layout), if present; otherwise the saved value."""
+        from ProstateNeedleSimLib.slicertissue import check_slicertissue_path
+        if saved and check_slicertissue_path(saved) is None:
+            return saved
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        guess = os.path.join(os.path.dirname(repo), "SlicerTissue")
+        if check_slicertissue_path(guess) is None:
+            if saved:
+                print(f"ProstateNeedleSim: saved SlicerTissue folder {saved} is not usable; using {guess}")
+            return guess
+        return saved
+
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
         self.logic = ProstateNeedleSimLogic()
@@ -69,7 +84,7 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         form.addRow("Segmentation:", self.segSelector)
         self.tissuePath = ctk.ctkPathLineEdit()
         self.tissuePath.filters = ctk.ctkPathLineEdit.Dirs
-        self.tissuePath.currentPath = s.value(f"{SETTINGS}/SlicerTissuePath", "")
+        self.tissuePath.currentPath = self._initialSlicerTissuePath(s.value(f"{SETTINGS}/SlicerTissuePath", ""))
         self.tissuePath.toolTip = "Folder of your SlicerTissue checkout (https://github.com/pieper/SlicerTissue)"
         form.addRow("SlicerTissue folder:", self.tissuePath)
         self.configPath = ctk.ctkPathLineEdit()
@@ -129,7 +144,7 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         form.addRow("Needle model:", self.needleModelCombo)
         self.dxSpin = qt.QDoubleSpinBox()
         self.dxSpin.setRange(0.0, 10.0); self.dxSpin.setSingleStep(0.5); self.dxSpin.setDecimals(1)
-        self.dxSpin.setSuffix(" mm"); self.dxSpin.setSpecialValueText("auto (8 mm CPU / 3 mm GPU)")
+        self.dxSpin.setSuffix(" mm"); self.dxSpin.setSpecialValueText("auto (config: 8 mm CPU / 3 mm GPU)")
         self.dxSpin.value = 0.0
         self.dxSpin.toolTip = "MPM grid spacing (particles are placed at half this spacing)"
         form.addRow("Grid spacing:", self.dxSpin)
@@ -402,7 +417,7 @@ class ProstateNeedleSimLogic(ScriptedLoadableModuleLogic):
         if self.scene is not None:
             self.cleanup()
         # pick up code edits without restarting Slicer
-        for mod in ("seg_io", "anatomy", "needle", "tracking", "slicertissue", "solvers.mpm_explicit", "solvers"):
+        for mod in ("config", "seg_io", "anatomy", "needle", "tracking", "slicertissue", "solvers.mpm_explicit", "solvers"):
             importlib.reload(importlib.import_module(f"ProstateNeedleSimLib.{mod}"))
         importlib.reload(ProstateNeedleSimLib)
         importlib.reload(scene_mod)

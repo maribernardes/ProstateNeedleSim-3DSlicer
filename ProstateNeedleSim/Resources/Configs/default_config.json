@@ -418,10 +418,10 @@
     "insertion_speed_mm_s": 50.0,
     "max_turn_deg_s": 30.0,
     "_speed_note": "insertion/withdrawal speed along the needle axis (also the speed the template moves). Simulation cost per mm of insertion scales with 1/speed.",
-    "capture_radius_mm": null,
-    "_capture_note": "null = particle spacing (dx/2)",
-    "tip_depth_mm": null,
-    "_tip_note": "length of the region ahead of the tip that is pushed; null = particle spacing",
+    "capture_radius_mm": 4.0,
+    "_capture_note": "shaft coupling: tissue within this distance of the shaft is captured (lateral springs, axial friction). Fixed in mm so the coupling does not depend on the grid; 4.0 = the particle spacing of the 8 mm calibration. null = particle spacing (dx/2)",
+    "tip_region_scale_mm": 4.0,
+    "_tip_note": "size scale s of the tip contact region (cylinder of radius 1.5 s, from 0.5 s behind to 1.5 s ahead of the tip). The tissue's resistance before puncture grows with this size, so it is fixed in mm; 4.0 = the particle spacing of the 8 mm calibration. null = particle spacing (grid-dependent)",
     "axial_stiffness_factor": 1.0,
     "_axial_note": "axial stick-slip friction: each captured particle is tied to the needle by an axial spring (factor x lateral spring) capped at friction_N_per_mm (Coulomb); stick displacement before slip = cap / spring",
     "contact_stiffness_N_per_mm": 5.0,
@@ -490,5 +490,21 @@
   "boundary": {
     "pin_mm": 6.0,
     "_note": "soft particles within this distance of the field-of-view faces are held fixed (tissue cut by the image boundary)"
+  },
+  "resolution": {
+    "_about": "Compute profile. default_dx_mm: grid spacing used when none is given, by device (auto device = CUDA GPU if available, else CPU; override with PNS_DEVICE / PNS_DX_MM). profiles: per grid spacing in mm; 'overrides' are deep-merged over this file when the model is built, because needle puncture and contact forces act over about one particle spacing. The base values in this file are the 8 mm calibration.",
+    "default_dx_mm": {"cpu": 8.0, "cuda": 3.0},
+    "profiles": {
+      "8": {
+        "calibrated": true,
+        "note": "Base values: run r4_a (8 mm grid, CPU, Dec 2026) vs Podder et al. 2006: max force before the prostate 14.1 N, in the prostate 10.4 N.",
+        "overrides": {}
+      },
+      "3": {
+        "calibrated": false,
+        "note": "Base values with the fixed tip/capture sizes (4 mm). Default target, GPU, Dec 2026, shaft capture limited to the cut track: max force before the prostate 14.0 N, in the prostate 13.0 N (8 mm: 13.9 / 11.7; Podder et al. 2006: 13.75 +/- 3.40 / 9.20 +/- 3.70); skin punctured at 32 mm (8 mm: 27 mm). OPEN: on the headless off-centre path the skin punctures at 63 mm (8 mm: 40 mm).",
+        "overrides": {}
+      }
+    }
   }
 }

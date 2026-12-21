@@ -1,11 +1,12 @@
 """Run a needle insertion headless (no Slicer) and save the force log as CSV.
 
     python scripts/run_insertion.py --seg "<segmentation.seg.nrrd>" --slicertissue "<SlicerTissue folder>"
-        [--config <json>] [--dx 5] [--solver mpm_explicit] [--needle-model flexible]
+        [--config <json>] [--dx 5] [--device auto|cpu|cuda:0] [--solver mpm_explicit] [--needle-model flexible]
         [--target R A S] [--roll 0] [--speed 50] [--depth <mm>] [--out insertion.csv]
 
 Defaults come from the configuration: target = prostate centroid, roll 0 (12 o'clock),
-50 mm/s, entry just outside the skin on the I-S line through the target.
+50 mm/s, entry just outside the skin on the I-S line through the target. Device auto = CUDA GPU if
+available, else CPU; dx = the config default for that device (8 mm CPU, 3 mm GPU).
 """
 import argparse, os, sys, time
 import numpy as np
@@ -20,22 +21,23 @@ def main():
     ap.add_argument("--seg", required=True)
     ap.add_argument("--slicertissue", required=True)
     ap.add_argument("--config", default=os.path.join(ROOT, "ProstateNeedleSim", "Resources", "Configs", "default_config.json"))
-    ap.add_argument("--dx", type=float, default=8.0)
+    ap.add_argument("--dx", type=float, default=None, help="grid spacing mm (default: per device, from the config)")
     ap.add_argument("--solver", default="mpm_explicit", choices=list(P.SOLVERS))
     ap.add_argument("--needle-model", default="flexible", choices=list(P.NEEDLE_MODELS))
     ap.add_argument("--target", type=float, nargs=3)
     ap.add_argument("--roll", type=float)
     ap.add_argument("--speed", type=float)
     ap.add_argument("--depth", type=float, help="insertion depth beyond the entry (default: to the target)")
-    ap.add_argument("--device", default=None)
+    ap.add_argument("--device", default="auto", help="auto (default), cpu or cuda:0")
     ap.add_argument("--out", default="insertion.csv")
     a = ap.parse_args()
 
     import warp as wp
     wp.config.quiet = True
     wp.init()
-    model = P.PelvisModel(a.seg, a.config, dx_mm=a.dx)
-    sim = P.create_solver(a.solver, model, a.slicertissue, device=a.device)
+    cfg, device, dx, _ = P.load_config(a.config, dx_mm=a.dx, device=a.device)
+    model = P.PelvisModel(a.seg, cfg, dx_mm=dx)
+    sim = P.create_solver(a.solver, model, a.slicertissue, device=device)
     ncfg = P.needle_config(model.cfg["needle"], a.needle_model, bevel_angle_deg=a.roll, insertion_speed_mm_s=a.speed)
     d = np.asarray(ncfg.get("entry", {}).get("direction", [0, 0, 1]), float); d /= np.linalg.norm(d)
     if a.target:

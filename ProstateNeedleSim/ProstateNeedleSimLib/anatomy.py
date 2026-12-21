@@ -1,9 +1,10 @@
 """Anatomy model: particles, materials, bone surface and anchors built from a segmentation
 and an anatomy configuration (JSON). Independent of the tissue solver and of Slicer."""
 from __future__ import annotations
-import json, time
+import copy, json, time
 import numpy as np
 from .seg_io import read_seg_nrrd
+from .config import apply_profile
 
 # ----------------------------------------------------------------------------
 # Config helpers
@@ -35,7 +36,11 @@ class PelvisModel:
         from scipy import ndimage as ndi
         self.ndi, self.log = ndi, log
         t0 = time.time()
-        self.cfg = json.load(open(config_path))
+        # config_path: a path or a dict (e.g. from load_config); the grid profile for dx_mm is merged once
+        self.cfg = copy.deepcopy(config_path) if isinstance(config_path, dict) else json.load(open(config_path))
+        self.config_warning = apply_profile(self.cfg, dx_mm)
+        if self.config_warning:
+            log(f"[pelvis] WARNING: {self.config_warning}")
         self.data, self.ijk2lps, self.segments = read_seg_nrrd(seg_path)
         self.ijk2ras = np.diag([-1, -1, 1, 1]) @ self.ijk2lps
         self.ras2ijk = np.linalg.inv(self.ijk2ras)

@@ -1,6 +1,7 @@
 """ProstateNeedleSimLib: simulation core for the ProstateNeedleSim Slicer extension.
 
 Modules
+  config        load_config: device (auto CPU/CUDA), grid spacing and per-grid parameter profiles
   seg_io        read .seg.nrrd segmentations (numpy only)
   anatomy       PelvisModel: particles, materials, bone surface, anchors from segmentation + config
   needle        Needle (flexible beam through a template, bevel), NeedleBeam, NEEDLE_MODELS
@@ -9,6 +10,7 @@ Modules
   slicertissue  bridge to Steve Pieper's SlicerTissue code (path setting)
   scene         Slicer scene controller (only inside Slicer)
 """
+from .config import load_config, resolve_device, default_dx_mm, deep_merge
 from .seg_io import read_seg_nrrd
 from .anatomy import PelvisModel, lame, wave_speed
 from .needle import Needle, NeedleBeam, NEEDLE_MODELS, needle_config, needle_label_params

@@ -196,7 +196,7 @@ def needle_label_params(model, ncfg):
         md = mats[mat]
         E = float(md.get("E", 0.0)) if md["model"] != "fluid" else 0.0
         kl[i] = kf * E * (h / 1000.0) / per_slice
-    return th, fm, kl, float(rc), float(ncfg.get("tip_depth_mm") or h)
+    return th, fm, kl, float(rc)
 
 
 # Needle model registry: key -> (label, config overrides applied on top of cfg["needle"])

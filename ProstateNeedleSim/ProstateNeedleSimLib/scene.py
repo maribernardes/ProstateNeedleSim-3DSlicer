@@ -14,6 +14,7 @@ from .anatomy import PelvisModel
 from .needle import Needle, needle_config
 from .tracking import SurfaceWarper, TissuePoint
 from .solvers import create_solver
+from .config import load_config
 
 NODE_PREFIXES = ("MPM *",)
 
@@ -38,14 +39,14 @@ class SimulationScene:
         self.log = log
         self.status_callback = status_callback
         self.steps_per_tick, self.particle_point_size, self.surfaces_in_3d = steps_per_tick, particle_point_size, surfaces_in_3d
-        self.device = "cuda:0" if wp.is_cuda_available() else "cpu"
-        dx = dx_mm or (3.0 if self.device != "cpu" else 8.0)   # CPU: full model incl. fascia is large
+        # device: CUDA if available (PNS_DEVICE overrides); dx: per-device default from the config
+        cfg, self.device, dx, _ = load_config(config_path, dx_mm=dx_mm)
         self.seg_node = seg_node
         if seg_node.GetParentTransformNode() is not None:
             log("WARNING: the segmentation is under a transform; the simulation uses its untransformed coordinates")
         tmp = os.path.join(tempfile.gettempdir(), "ProstateNeedleSim_segmentation.seg.nrrd")
         write_segmentation(seg_node, tmp)
-        self.model = PelvisModel(tmp, config_path, dx_mm=dx, log=log)
+        self.model = PelvisModel(tmp, cfg, dx_mm=dx, log=log)
         self.sim = create_solver(solver, self.model, slicertissue_path, device=self.device)
         self.solver_key, self.needle_model = solver, needle_model
         self.ncfg = needle_config(self.model.cfg.get("needle", {}), needle_model,
