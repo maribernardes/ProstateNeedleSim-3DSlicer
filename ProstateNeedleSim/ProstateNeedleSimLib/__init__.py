@@ -13,7 +13,7 @@ Modules
 from .config import load_config, resolve_device, default_dx_mm, deep_merge
 from .seg_io import read_seg_nrrd
 from .anatomy import PelvisModel, lame, wave_speed
-from .needle import Needle, NeedleBeam, NEEDLE_MODELS, needle_config, needle_label_params
+from .needle import Needle, NeedleBeam, NEEDLE_MODELS, needle_config, needle_label_params, plan_guide
 from .tracking import SurfaceWarper, TissuePoint
 from .solvers import SOLVERS, create_solver
 from .slicertissue import import_slicertissue_mpm, check_slicertissue_path

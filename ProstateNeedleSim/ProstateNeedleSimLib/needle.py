@@ -22,6 +22,10 @@ class NeedleBeam:
             return np.zeros(1)
         n = int(np.ceil(depth / self.ds - 1e-9))
         z = np.minimum(np.arange(n + 1) * self.ds, depth)
+        if n >= 2 and z[-1] - z[-2] < 0.5 * self.ds:
+            # merge a short last element into the previous one: an element much shorter than ds makes
+            # the stiffness matrix ill-conditioned (EI / l^3) and the solve jumps when a node is added
+            z = np.delete(z, -2)
         return z
 
     def solve(self, z, k, b, f_tip):
@@ -214,3 +218,30 @@ def needle_config(base_cfg, model_key="flexible", **overrides):
     cfg.update(NEEDLE_MODELS[model_key]["overrides"])
     cfg.update({k: v for k, v in overrides.items() if v is not None})
     return cfg
+
+
+def plan_guide(model, ncfg, target_ras, entry_point_ras=None, guide_gap_mm=None, log=None):
+    """Needle guide (template: where the beam is clamped) and direction for a target.
+
+    Direction: from the skin entry point to the target if entry_point_ras is given, else
+    ncfg["entry"]["direction"] (default I->S). Guide: guide_gap_mm before the outer skin surface
+    on the line through the target (0 = touching the perineum; None = the config's
+    entry.guide_gap_mm, or the older entry.gap_mm). If the line misses the skin, the guide is just
+    below the first modelled tissue. Returns (guide_ras, unit direction, gap_mm used)."""
+    ecfg = ncfg.get("entry", {})
+    t = np.asarray(target_ras, float)
+    d = np.asarray(ecfg.get("direction", [0, 0, 1]), float); d /= np.linalg.norm(d)
+    if entry_point_ras is not None:
+        v = t - np.asarray(entry_point_ras, float)
+        if np.linalg.norm(v) >= 1.0:
+            d = v / np.linalg.norm(v)
+        elif log:
+            log("Entry point coincides with the target: using the default direction")
+    g = guide_gap_mm if guide_gap_mm is not None else ecfg.get("guide_gap_mm", ecfg.get("gap_mm", 2.0))
+    g = max(0.0, float(g))
+    e = model.find_skin_entry(t, d, skin=ecfg.get("skin_segment", "skin"), gap_mm=g)
+    if e is None:
+        if log:
+            log("No skin on the needle line: starting just below the first modelled tissue")
+        e = model.find_needle_entry(t, d)
+    return e, d, g

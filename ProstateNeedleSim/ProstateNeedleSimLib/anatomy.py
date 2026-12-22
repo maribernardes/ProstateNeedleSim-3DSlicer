@@ -163,6 +163,46 @@ class PelvisModel:
     def ras_to_sim(self, ras):
         return ((np.asarray(ras, np.float64) - self.origin_ras) / 1000.0).astype(np.float32)
 
+    def surface_slope(self, L, p_ras, d, sigma_mm=2.0, search_mm=10.0, max_slope=1.0):
+        """Slope of the surface of label L (index into self.labels) where the line p + t d enters it,
+        from the segmentation (reference configuration, independent of the MPM grid). The entry is the
+        not-L -> L crossing along +d closest to p within +/- search_mm. The normal is the gradient of the
+        indicator smoothed with a Gaussian (sigma_mm). Returns g (RAS, perpendicular to d): the surface
+        is s = g.l locally (s along d, l lateral), i.e. it recedes toward +g, and |g| = tan(angle between
+        the surface normal and d), capped at max_slope. None if no crossing is found."""
+        d = np.asarray(d, float) / np.linalg.norm(d)
+        t = np.arange(-search_mm, search_mm + 1e-9, 0.25)
+        ijk = np.rint(self.ras_to_ijk(p_ras[None, :] + t[:, None] * d[None, :])).astype(int)
+        ok = np.all((ijk >= 0) & (ijk < self.shape), axis=1)
+        inside = np.zeros(len(t), bool)
+        inside[ok] = self.label_vol[ijk[ok, 0], ijk[ok, 1], ijk[ok, 2]] == L + 1
+        cross = np.nonzero(~inside[:-1] & inside[1:])[0]
+        if len(cross) == 0:
+            return None
+        k = cross[np.argmin(np.abs(t[cross]))]
+        q = p_ras + 0.5 * (t[k] + t[k + 1]) * d
+        c = np.rint(self.ras_to_ijk(q)).astype(int)
+        rad = np.ceil(3.0 * sigma_mm / self.spacing).astype(int) + 2
+        lo = np.maximum(c - rad, 0); hi = np.minimum(c + rad + 1, self.shape)
+        win = (self.label_vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] == L + 1).astype(np.float32)
+        win = self.ndi.gaussian_filter(win, sigma_mm / self.spacing, mode="nearest")
+        gi = np.array([np.gradient(win, axis=a)[tuple(c - lo)] for a in range(3)])   # d/d(ijk)
+        n_in = self.ras2ijk[:3, :3].T @ gi                                            # d/d(RAS), into L
+        nn = np.linalg.norm(n_in)
+        if nn <= 0.0:
+            return None
+        n_in = n_in / nn
+        cz = float(np.dot(n_in, d))
+        lat = n_in - cz * d
+        if cz <= 1e-6:
+            g = -lat / max(np.linalg.norm(lat), 1e-12) * max_slope
+        else:
+            g = -lat / cz
+        gn = float(np.linalg.norm(g))
+        if gn > max_slope:
+            g = g * (max_slope / gn)
+        return g
+
     # --- bone signed distance field on the MPM grid ---------------------------
     def _sample_native(self, vol, ras, outside):
         ijk = self.ras_to_ijk(ras)
@@ -290,9 +330,10 @@ class PelvisModel:
         return None if best is None else best[1]
 
     def find_skin_entry(self, target_ras, direction=(0, 0, 1), skin="skin", gap_mm=2.0, max_mm=300.0):
-        """Needle start just outside the skin, on the straight line through the target along
-        `direction` (default I->S): walking from the target against `direction`, the last skin
-        voxel before leaving the body, plus gap_mm. None if the line never meets the skin."""
+        """Needle guide position: on the straight line through the target along `direction`
+        (default I->S), gap_mm before the outer skin surface (walking from the target against
+        `direction`, the last skin sample before leaving the body, plus 0.5 mm). gap_mm 0 =
+        guide touching the skin. None if the line never meets the skin."""
         d = np.asarray(direction, float); d /= np.linalg.norm(d)
         segs = self.find(skin)
         if not segs:

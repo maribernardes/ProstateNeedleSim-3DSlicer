@@ -11,7 +11,7 @@ import qt, vtk, slicer
 from vtk.util import numpy_support
 
 from .anatomy import PelvisModel
-from .needle import Needle, needle_config
+from .needle import Needle, needle_config, plan_guide
 from .tracking import SurfaceWarper, TissuePoint
 from .solvers import create_solver
 from .config import load_config
@@ -29,16 +29,19 @@ def write_segmentation(seg_node, path):
 
 
 class SimulationScene:
+    VIEW_3D_MODES = ("particles", "surfaces", "both")
+
     def __init__(self, seg_node, config_path, slicertissue_path, dx_mm=None, solver="mpm_explicit",
                  needle_model="flexible", roll_deg=None, speed_mm_s=None, target_ras=None,
-                 steps_per_tick=10, tick_ms=20, particle_point_size=4, surfaces_in_3d=False,
+                 guide_gap_mm=None, entry_point_ras=None,
+                 steps_per_tick=None, tick_ms=10, particle_point_size=4, view_3d=None,
                  status_callback=None, log=print):
         import warp as wp
         wp.config.quiet = True
         wp.init()
         self.log = log
         self.status_callback = status_callback
-        self.steps_per_tick, self.particle_point_size, self.surfaces_in_3d = steps_per_tick, particle_point_size, surfaces_in_3d
+        self.steps_per_tick, self.particle_point_size = steps_per_tick, particle_point_size
         # device: CUDA if available (PNS_DEVICE overrides); dx: per-device default from the config
         cfg, self.device, dx, _ = load_config(config_path, dx_mm=dx_mm)
         self.seg_node = seg_node
@@ -54,6 +57,10 @@ class SimulationScene:
         ecfg = self.ncfg.get("entry", {})
         self._ecfg = ecfg
         self.dir0 = np.asarray(ecfg.get("direction", [0, 0, 1]), float); self.dir0 /= np.linalg.norm(self.dir0)
+        # needle guide: guide_gap_mm before the skin (0 = touching the perineum), on the line from the
+        # chosen skin entry point to the target (None: the straight line along entry.direction)
+        self.guide_gap_mm = guide_gap_mm
+        self.entry_point = None if entry_point_ras is None else np.asarray(entry_point_ras, float)
         # target_ras is given in the undeformed (planning) anatomy, like the default
         self.target = np.asarray(target_ras, float) if target_ras is not None else self.default_target()
         self.entry = self._entry_for(self.target)
@@ -63,8 +70,33 @@ class SimulationScene:
         log(f"Target {np.round(self.target, 1)} attached to: {where or 'nothing (fixed point in space)'}")
         self._target_prog = self.target.copy()
         self.needle = None
+        dcfg = self.model.cfg.get("display", {})
+        # lighter display: at most max_particles_3d points drawn; steps per tick sized so the solver
+        # gets about tick_budget_ms between display updates (steps_per_tick given = fixed count)
+        self.max_particles_3d = int(dcfg.get("max_particles_3d", 100000))
+        self.tick_budget_ms = float(dcfg.get("tick_budget_ms", 80.0))
+        tick_ms = int(dcfg.get("idle_ms", tick_ms))
+        self.refresh_ms = float(dcfg.get("refresh_ms", 250.0))
+        self._last_refresh = 0.0
+        self._n_tick = steps_per_tick or 10
+        self.display_ms = 0.0
+        # 3D view: "particles", "surfaces" or "both" (slice views always show the warped surfaces)
+        if view_3d:
+            self.view_3d, self.view_3d_source = view_3d, "module"
+        else:
+            self.view_3d, self.view_3d_source = str(dcfg.get("view_3d", "particles")), "config display.view_3d"
+        if self.view_3d not in self.VIEW_3D_MODES:
+            raise ValueError(f"display.view_3d must be one of {self.VIEW_3D_MODES}, not '{self.view_3d}'")
+        self.surfaces_in_3d = self.view_3d in ("surfaces", "both")
         self._make_nodes()
+        self.set_view_3d(self.view_3d, source=self.view_3d_source)
+        self.set_clip_behind_tip(bool(dcfg.get("clip_behind_tip", False)))
+        # single-shot timer re-armed after each tick: at least tick_ms of idle time between ticks, so
+        # Slicer and the desktop compositor get the GPU and event loop (a repeating timer fired
+        # back-to-back when a tick took longer than tick_ms, which made the windows flicker)
+        self._running = False
         self.timer = qt.QTimer()
+        self.timer.setSingleShot(True)
         self.timer.setInterval(tick_ms)
         self.timer.connect("timeout()", self._tick)
         self.reset()
@@ -76,11 +108,9 @@ class SimulationScene:
         return P.mean(0) + np.asarray(dt.get("offset_mm", [0, 0, 0]), float)
 
     def _entry_for(self, target):
-        e = self.model.find_skin_entry(target, self.dir0, skin=self._ecfg.get("skin_segment", "skin"),
-                                       gap_mm=float(self._ecfg.get("gap_mm", 2.0)))
-        if e is None:
-            self.log("No skin on the line through the target: starting just below the lowest modelled tissue")
-            e = self.model.find_needle_entry(target, self.dir0)
+        """Needle guide position (= template, where the beam is clamped) for this target. Sets dir0."""
+        e, self.dir0, self.guide_gap_mm = plan_guide(self.model, self.ncfg, target, self.entry_point,
+                                                     self.guide_gap_mm, log=self.log)
         return e
 
     def target_depth(self):
@@ -92,6 +122,13 @@ class SimulationScene:
             for n in list(slicer.util.getNodes(name).values()):
                 slicer.mrmlScene.RemoveNode(n)
 
+    def _opacity_3d(self, seg_name):
+        """3D opacity from the config's display.opacity_3d {name substring: opacity} (default 1)."""
+        for pat, op in self.model.cfg.get("display", {}).get("opacity_3d", {}).items():
+            if not pat.startswith("_") and pat.lower() in seg_name.lower():
+                return float(op)
+        return 1.0
+
     def _hidden_by_config(self, seg_name, view):
         """True if the configuration's display section hides this segment in view ('3d' or '2d')."""
         pats = self.model.cfg.get("display", {}).get(f"hide_{view}", [])
@@ -99,11 +136,25 @@ class SimulationScene:
 
     def _make_nodes(self):
         self._remove_nodes()
+        # "hide tissue behind the tip": plane through the needle tip, normal = tip direction. Done in
+        # numpy by keeping only the cells ahead of it (n.(x - tip) >= 0) in each 3D model's cell
+        # array, so no VTK pipeline is switched (Slicer's clip node and a vtkClipPolyData pipeline
+        # both failed in the GUI: wrong side / crash)
+        self.clip_behind_tip = False
+        self._plane = (np.asarray(self.entry, float), np.asarray(self.dir0, float))
         self._make_surfaces()
         m = self.model
         self.particle_sets = []
+        # cap counted over the particles of segments not hidden by the config (the fascia filler,
+        # hidden, is most of the particles)
+        n_vis = sum(int((m.label == li).sum()) for li, L in enumerate(m.labels)
+                    if not self._hidden_by_config(L["seg"]["name"], "3d"))
+        stride = max(1, int(np.ceil(n_vis / max(1, self.max_particles_3d))))
+        self.particle_stride = stride
+        if stride > 1:
+            self.log(f"3D view: every {stride}th particle shown ({n_vis} visible, display.max_particles_3d {self.max_particles_3d})")
         for li, L in enumerate(m.labels):
-            idx = np.flatnonzero(m.label == li)
+            idx = np.flatnonzero(m.label == li)[::stride]
             if len(idx) == 0:
                 continue
             pts = vtk.vtkPoints()
@@ -116,7 +167,7 @@ class SimulationScene:
             node = slicer.modules.models.logic().AddModel(poly)
             node.SetName("MPM particles " + L["name"])
             d = node.GetDisplayNode()
-            d.SetColor(*L["color"]); d.SetScalarVisibility(False)
+            d.SetColor(*L["color"]); d.SetScalarVisibility(False); d.SetOpacity(self._opacity_3d(L["seg"]["name"]))
             d.SetRepresentation(0); d.SetPointSize(self.particle_point_size)
             try:
                 d.SetRenderPointsAsSpheres(True)
@@ -124,7 +175,9 @@ class SimulationScene:
                 pass
             hidden = self._hidden_by_config(L["seg"]["name"], "3d")
             d.SetVisibility2D(False); d.SetVisibility3D(not hidden)
-            self.particle_sets.append(dict(idx=idx, points=pts, view=view, poly=poly, node=node, hidden=hidden))
+            self.particle_sets.append(dict(idx=idx, points=pts, view=view, poly=poly, node=node, hidden=hidden,
+                                           node3d=node, cells=verts, cell_kind="verts",
+                                           conn=np.arange(len(idx), dtype=np.int64), npc=1))
         r = 0.5 * float(self.ncfg.get("outer_diameter_mm", 1.473))
         self.needle_poly = vtk.vtkPolyData()
         self._set_needle_polyline(np.array([[0, 0, 0], [0, 0, 1.0]]))
@@ -142,6 +195,9 @@ class SimulationScene:
         self.entry_node.AddControlPoint(vtk.vtkVector3d(*self.entry), "entry")
         self.entry_node.SetLocked(True)
         self.entry_node.GetDisplayNode().SetSelectedColor(1.0, 0.8, 0.0)
+        gs = float(self.model.cfg.get("display", {}).get("markup_glyph_size_mm", 1.0))   # absolute, mm
+        for mk in (self.target_node, self.entry_node):
+            md = mk.GetDisplayNode(); md.SetUseGlyphScale(False); md.SetGlyphSize(gs)
 
     def _make_surfaces(self):
         seg_node = self.seg_node
@@ -161,7 +217,8 @@ class SimulationScene:
             seg_node.GetClosedSurfaceRepresentation(sid, poly)
             if poly.GetNumberOfPoints() == 0:
                 continue
-            surf = vtk.vtkPolyData(); surf.DeepCopy(poly)
+            tri = vtk.vtkTriangleFilter(); tri.SetInputData(poly); tri.PassVertsOff(); tri.PassLinesOff(); tri.Update()
+            surf = vtk.vtkPolyData(); surf.DeepCopy(tri.GetOutput())
             pts_vtk = surf.GetPoints()
             view = numpy_support.vtk_to_numpy(pts_vtk.GetData())
             warper = SurfaceWarper(self.model, s["name"], view.astype(np.float64))
@@ -173,11 +230,25 @@ class SimulationScene:
             node = slicer.modules.models.logic().AddModel(surf)
             node.SetName("MPM " + s["name"])
             d = node.GetDisplayNode()
-            d.SetColor(*seg.GetSegment(sid).GetColor()); d.SetScalarVisibility(False)
-            d.SetVisibility2D(True); d.SetSliceIntersectionThickness(2)
-            d.SetVisibility3D(self.surfaces_in_3d)
-            self.surfaces.append(dict(warper=warper, points=pts_vtk, view=view, disp=dv, disp_vtk=da,
-                                      poly=surf, node=node))
+            col = seg.GetSegment(sid).GetColor()
+            d.SetColor(*col); d.SetScalarVisibility(False)
+            d.SetVisibility2D(True); d.SetSliceIntersectionThickness(2); d.SetVisibility3D(False)
+            # 3D copy of the same mesh (can be clipped at the needle tip; slice views stay whole)
+            # its own polydata sharing the points and the displacement array, with its own triangle list
+            conn = numpy_support.vtk_to_numpy(surf.GetPolys().GetConnectivityArray()).astype(np.int64).copy()
+            surf3 = vtk.vtkPolyData(); surf3.SetPoints(pts_vtk)
+            tris3 = vtk.vtkCellArray(); surf3.SetPolys(tris3)
+            surf3.GetPointData().AddArray(da)
+            node3 = slicer.modules.models.logic().AddModel(surf3)
+            node3.SetName("MPM " + s["name"] + " (3D)")
+            d3 = node3.GetDisplayNode()
+            d3.SetColor(*col); d3.SetScalarVisibility(False); d3.SetVisibility2D(False)
+            d3.SetVisibility3D(self.surfaces_in_3d); d3.SetOpacity(self._opacity_3d(s["name"]))
+            item = dict(warper=warper, points=pts_vtk, view=view, disp=dv, disp_vtk=da,
+                        poly=surf, node=node, node3d=node3, poly3d=surf3, cells=tris3, cell_kind="polys",
+                        conn=conn, npc=3)
+            self._set_cells(item, None)
+            self.surfaces.append(item)
 
     def _set_needle_polyline(self, pts):
         vp = vtk.vtkPoints(); vp.SetData(numpy_support.numpy_to_vtk(np.asarray(pts, np.float32), deep=1))
@@ -190,29 +261,74 @@ class SimulationScene:
     # ---------- display ----------
     def color_by(self, what="segment"):
         for s in self.surfaces:
-            d = s["node"].GetDisplayNode()
-            if what == "segment":
-                d.SetScalarVisibility(False)
-            else:
-                d.SetActiveScalar("displacement_mm", vtk.vtkAssignAttribute.POINT_DATA)
-                d.SetAndObserveColorNodeID("vtkMRMLColorTableNodeFileViridis.txt")
-                d.SetScalarRangeFlag(slicer.vtkMRMLDisplayNode.UseManualScalarRange)
-                d.SetScalarRange(0.0, 6.0)
-                d.SetScalarVisibility(True)
+            for d in (s["node"].GetDisplayNode(), s["node3d"].GetDisplayNode()):
+                if what == "segment":
+                    d.SetScalarVisibility(False)
+                else:
+                    d.SetActiveScalar("displacement_mm", vtk.vtkAssignAttribute.POINT_DATA)
+                    d.SetAndObserveColorNodeID("vtkMRMLColorTableNodeFileViridis.txt")
+                    d.SetScalarRangeFlag(slicer.vtkMRMLDisplayNode.UseManualScalarRange)
+                    d.SetScalarRange(0.0, 6.0)
+                    d.SetScalarVisibility(True)
+
+    def set_view_3d(self, mode, source="module"):
+        """3D view: "particles", "surfaces" (lighter: no particle positions copied) or "both"."""
+        if mode not in self.VIEW_3D_MODES:
+            raise ValueError(f"3D view must be one of {self.VIEW_3D_MODES}")
+        self.view_3d, self.view_3d_source = mode, source
+        self.show_surfaces_3d(mode in ("surfaces", "both"))
+        self.show_particles(mode in ("particles", "both"))
 
     def show_particles(self, show=True, include_hidden=False):
         """Particles in 3D; segments hidden by the configuration (e.g. fascia) stay hidden
-        unless include_hidden=True."""
+        unless include_hidden=True. Hidden particle sets are not copied from the device."""
         for p in self.particle_sets:
-            if p["hidden"] and not include_hidden:
-                continue
-            p["node"].GetDisplayNode().SetVisibility3D(bool(show))
-        if show:
+            vis = bool(show) and (include_hidden or not p["hidden"])
+            p["node"].GetDisplayNode().SetVisibility3D(vis)
+        self._set_watch()
+        if show and hasattr(self, "needle") and self.needle is not None:
             self._update_display()
+
+    def set_clip_behind_tip(self, on=True):
+        """3D view only: hide the tissue (particles and surfaces) behind a plane through the needle
+        tip, perpendicular to the needle at the tip. Slice views are not clipped."""
+        self.clip_behind_tip = bool(on)
+        self._update_tip_plane()
+        self._apply_clip()
+
+    def _update_tip_plane(self):
+        if getattr(self, "needle", None) is not None:
+            self._plane = (np.asarray(self.needle.tip, float), np.asarray(self.needle.tip_dir(), float))
+
+    @staticmethod
+    def _set_cells(item, keep):
+        """Fill the 3D model's cell array with all cells (keep None) or the cells where keep is True."""
+        npc, conn = item["npc"], item["conn"]
+        if keep is not None:
+            conn = conn.reshape(-1, npc)[keep].ravel()
+        n = len(conn) // npc
+        offs = np.arange(0, (n + 1) * npc, npc, dtype=np.int64)
+        item["cells"].SetData(numpy_support.numpy_to_vtkIdTypeArray(offs, deep=1),
+                              numpy_support.numpy_to_vtkIdTypeArray(np.ascontiguousarray(conn), deep=1))
+        item["cells"].Modified()
+
+    def _apply_clip(self):
+        """Keep the cells ahead of the tip plane (all of a triangle's vertices ahead) in 3D models."""
+        o, n = self._plane
+        for item in self.particle_sets + self.surfaces:
+            if not item["node3d"].GetDisplayNode().GetVisibility3D() and self.clip_behind_tip:
+                continue
+            if self.clip_behind_tip:
+                ahead = (item["view"] - o.astype(np.float32)) @ n.astype(np.float32) >= 0.0
+                keep = ahead[item["conn"]].reshape(-1, item["npc"]).all(1)
+                self._set_cells(item, keep)
+            else:
+                self._set_cells(item, None)
+            p = item.get("poly3d", item["poly"]); p.Modified()
 
     def show_surfaces_3d(self, show=True):
         for s in self.surfaces:
-            s["node"].GetDisplayNode().SetVisibility3D(bool(show))
+            s["node3d"].GetDisplayNode().SetVisibility3D(bool(show))
 
     # ---------- needle commands ----------
     def set_speed(self, mm_s):
@@ -266,14 +382,42 @@ class SimulationScene:
             where = self.target_tracker.attach_reference(ras)
         else:
             where = self.target_tracker.attach(ras, self.sim.positions_ras())
+        self._set_watch()
         self._follow_target(self.sim.positions_ras())
         ref = self.target_tracker.reference_position()
         self.log(f"Target: planned (undeformed) {np.round(ref, 1)}, now {np.round(self.target, 1)}, "
                  f"in {where or 'no tissue (fixed point)'}")
-        self.entry = self._entry_for(self.target)           # aim at where the target is now
+        self._replan()                                      # aim at where the target is now
+        return True
+
+    def _replan(self):
+        """Recompute the guide position and direction for the current target (needle withdrawn)."""
+        self.entry = self._entry_for(self.target)
         self.entry_node.SetNthControlPointPosition(0, *self.entry)
-        self.needle.T = self.entry.copy(); self.needle.template_cmd = self.entry.copy()
+        nd = self.needle
+        nd.T = self.entry.copy(); nd.template_cmd = self.entry.copy()
+        nd.dir = self.dir0.copy(); nd.dir_cmd = self.dir0.copy()
         self.depth_cmd = min(self.depth_cmd, 0.0)
+
+    def set_guide_gap(self, mm):
+        """Needle guide distance before the skin along the needle (0 = touching the perineum)."""
+        if self.target_locked():
+            self.log("Needle inserted: withdraw to move the guide.")
+            return False
+        self.guide_gap_mm = max(0.0, float(mm))
+        self._replan()
+        self.log(f"Guide {self.guide_gap_mm:.1f} mm before the skin at {np.round(self.entry, 1)}")
+        return True
+
+    def set_entry_point(self, ras):
+        """Skin entry point (RAS, planning anatomy): the needle goes from it to the target.
+        None = straight line along the configured direction through the target."""
+        if self.target_locked():
+            self.log("Needle inserted: withdraw to change the entry point.")
+            return False
+        self.entry_point = None if ras is None else np.asarray(ras, float)
+        self._replan()
+        self.log(f"Needle direction {np.round(self.dir0, 3)}, guide at {np.round(self.entry, 1)}")
         return True
 
     def _check_target(self):
@@ -294,9 +438,13 @@ class SimulationScene:
         self.target_node.SetNthControlPointPosition(0, *t)
 
     # ---------- run control ----------
-    def start(self): self.timer.start()
-    def stop(self): self.timer.stop()
-    def is_running(self): return self.timer.isActive()
+    def start(self):
+        self._running = True; self.timer.start()
+
+    def stop(self):
+        self._running = False; self.timer.stop()
+
+    def is_running(self): return self._running
 
     def reset(self):
         self.sim.reset_state()
@@ -342,12 +490,24 @@ class SimulationScene:
 
     # ---------- loop ----------
     def _tick(self):
-        t0 = time.time()
         self._check_target()
         self.needle.tip_cmd = self.needle.T + self.depth_cmd * self.needle.dir
-        self.sim.step(self.steps_per_tick)
-        self._update_display()
-        self._report((time.time() - t0) * 1e3 / self.steps_per_tick)
+        n = self._n_tick
+        t0 = time.time()
+        self.sim.step(n)                    # ends with a device sync (needle force read-back)
+        ms = (time.time() - t0) * 1e3 / n
+        if self.steps_per_tick is None:
+            self._n_tick = int(np.clip(round(self.tick_budget_ms / max(ms, 1e-3)), 1, 5000))
+        # screen refresh at most every refresh_ms (wall clock): each refresh costs Slicer ~0.1-0.3 s
+        # (model updates, slice cutting, render), so the solver runs several ticks in between
+        now = time.time()
+        if (now - self._last_refresh) * 1e3 >= self.refresh_ms or not self._running:
+            self._update_display()
+            self.display_ms = (time.time() - now) * 1e3
+            self._last_refresh = time.time()
+        self._report(ms)
+        if self._running:
+            self.timer.start()
 
     def status(self, ms_per_step=0.0):
         nd, sim = self.needle, self.sim
@@ -368,8 +528,10 @@ class SimulationScene:
                     target_ras=[float(v) for v in self.target], target_structure=self.target_tracker.structure,
                     target_ref_ras=[float(v) for v in self.target_tracker.reference_position()],
                     target_locked=self.target_locked(),
-                    entry_ras=[float(v) for v in self.entry],
-                    ms_per_step=ms_per_step, running=self.is_running())
+                    entry_ras=[float(v) for v in self.entry], guide_gap_mm=self.guide_gap_mm,
+                    direction=[float(v) for v in self.dir0],
+                    ms_per_step=ms_per_step, steps_per_tick=getattr(self, '_n_tick', 0),
+                    display_ms=getattr(self, 'display_ms', 0.0), running=self.is_running())
 
     def _report(self, ms_per_step):
         s = self.status(ms_per_step)
@@ -377,23 +539,54 @@ class SimulationScene:
                 f"tip: {s['tip_mode']} {s['tip_structure']} | tip {s['tip_force_N']:4.2f} N  friction {s['friction_N']:5.2f} N | "
                 f"deflection {s['deflection_mm']:4.2f} mm | to target {s['to_target_mm']:5.1f} mm "
                 f"(lateral {s['lateral_error_mm']:4.2f}; target moved {s['target_moved_mm']:4.2f}) | "
-                f"roll {s['roll_deg']:.0f} | {s['speed_mm_s']:.0f} mm/s | {s['ms_per_step']:4.1f} ms/step")
+                f"roll {s['roll_deg']:.0f} | {s['speed_mm_s']:.0f} mm/s | {s['ms_per_step']:4.1f} ms/step x {self._n_tick} | display {self.display_ms:.0f} ms")
         slicer.util.showStatusMessage(line)
         if self.status_callback is not None:
             self.status_callback(s)
 
-    def _update_display(self):
-        ras = self.sim.positions_ras()
-        u = self.sim.displacement_mm()
-        if self.target_tracker.p0 is not None:
-            self._follow_target(ras)
+    def _set_watch(self):
+        """Set the solver's display buffers: positions of the shown particles (plus the target's
+        neighbours) and IDW displacements of the surface vertices, both computed on the device,
+        so each update copies only what is drawn."""
+        shown = [p for p in self.particle_sets if p["node"].GetDisplayNode().GetVisibility3D()]
+        parts, o = [], 0
         for p in self.particle_sets:
-            if p["node"].GetDisplayNode().GetVisibility3D():
-                p["view"][:] = ras[p["idx"]]
+            p["sl"] = None
+        for p in shown:
+            p["sl"] = slice(o, o + len(p["idx"])); parts.append(p["idx"]); o += len(p["idx"])
+        tidx = self.target_tracker.idx
+        self._target_sl = None
+        if tidx is not None:
+            self._target_sl = slice(o, o + len(tidx)); parts.append(np.asarray(tidx)); o += len(tidx)
+        K = 8
+        vidx, vw, o = [], [], 0
+        for sf in self.surfaces:
+            wr = sf["warper"]; i, w = wr.idx, wr.w
+            if i.shape[1] < K:                      # pad small segments (k < 8) with zero weights
+                pad = K - i.shape[1]
+                i = np.hstack([i, np.repeat(i[:, :1], pad, 1)]); w = np.hstack([w, np.zeros((len(w), pad), w.dtype)])
+            sf["sl"] = slice(o, o + len(i)); vidx.append(i); vw.append(w); o += len(i)
+        self.sim.set_display(np.concatenate(parts) if parts else np.zeros(0, np.int64),
+                             np.vstack(vidx) if vidx else np.zeros((0, K), np.int64),
+                             np.vstack(vw) if vw else np.zeros((0, K), np.float32))
+        self._ras = self.model.ras0.copy()          # full array: only the target's particles are refreshed
+
+    def _update_display(self):
+        pts, dv = self.sim.display_data()
+        if self.target_tracker.p0 is not None:
+            if self._target_sl is not None:
+                self._ras[self.target_tracker.idx] = pts[self._target_sl]
+            self._follow_target(self._ras)
+        for p in self.particle_sets:
+            if p["sl"] is not None and p["node"].GetDisplayNode().GetVisibility3D():
+                p["view"][:] = pts[p["sl"]]
                 p["points"].Modified(); p["poly"].Modified()
-        for s in self.surfaces:
-            v = s["warper"].warp(u)
-            s["view"][:] = v
-            s["disp"][:] = np.linalg.norm(v - s["warper"].rest, axis=1)
-            s["points"].Modified(); s["disp_vtk"].Modified(); s["poly"].Modified()
+        for sf in self.surfaces:
+            d = dv[sf["sl"]]
+            np.add(sf["warper"].rest, d, out=sf["view"], casting="unsafe")
+            sf["disp"][:] = np.sqrt((d * d).sum(1))
+            sf["points"].Modified(); sf["disp_vtk"].Modified(); sf["poly"].Modified()
         self._set_needle_polyline(self.needle.centerline())
+        if self.clip_behind_tip:
+            self._update_tip_plane()
+            self._apply_clip()

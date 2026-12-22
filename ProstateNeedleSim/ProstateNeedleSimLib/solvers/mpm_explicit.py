@@ -15,6 +15,22 @@ def make_simulator_class(mpm):
     _bspline_w = mpm._bspline_w
 
     @wp.kernel
+    def gather_vec3(src: wp.array(dtype=wp.vec3), idx: wp.array(dtype=int), out: wp.array(dtype=wp.vec3)):
+        i = wp.tid()
+        out[i] = src[idx[i]]
+
+    @wp.kernel
+    def idw_disp(x: wp.array(dtype=wp.vec3), x0: wp.array(dtype=wp.vec3), idx: wp.array2d(dtype=int),
+                 w: wp.array2d(dtype=float), k: int, out: wp.array(dtype=wp.vec3)):
+        """Display: displacement (mm) of surface vertices, inverse-distance weighted over k particles."""
+        v = wp.tid()
+        acc = wp.vec3(0.0, 0.0, 0.0)
+        for j in range(k):
+            pi = idx[v, j]
+            acc += w[v, j] * (x[pi] - x0[pi])
+        out[v] = acc * 1000.0
+
+    @wp.kernel
     def p2g_mat(x: wp.array(dtype=wp.vec3), v: wp.array(dtype=wp.vec3), F: wp.array(dtype=wp.mat33),
                 C: wp.array(dtype=wp.mat33), m_p: wp.array(dtype=float), vol_p: wp.array(dtype=float),
                 mu_p: wp.array(dtype=float), lam_p: wp.array(dtype=float), model: wp.array(dtype=int),
@@ -52,6 +68,160 @@ def make_simulator_class(mpm):
                     dpos = wp.vec3(float(gi) * dx, float(gj) * dx, float(gk) * dx) - xp
                     wp.atomic_add(grid_v, flat, w * (mp * v[p] + affine @ dpos))
                     wp.atomic_add(grid_m, flat, w * mp)
+
+    # --- two-field contact (sliding interfaces); used only when sliding_contact is enabled -------------
+    @wp.func
+    def _bspline_dw(fx: float, i: int) -> float:
+        """Derivative of the quadratic B-spline weight with respect to fx."""
+        if i == 0:
+            return -(1.5 - fx)
+        elif i == 1:
+            return -2.0 * (fx - 1.0)
+        else:
+            return fx - 0.5
+
+    @wp.kernel
+    def p2g_fields(x: wp.array(dtype=wp.vec3), v: wp.array(dtype=wp.vec3), F: wp.array(dtype=wp.mat33),
+                   C: wp.array(dtype=wp.mat33), m_p: wp.array(dtype=float), vol_p: wp.array(dtype=float),
+                   mu_p: wp.array(dtype=float), lam_p: wp.array(dtype=float), model: wp.array(dtype=int),
+                   field: wp.array(dtype=int), partner: wp.array(dtype=int),
+                   grid_v: wp.array(dtype=wp.vec3), grid_m: wp.array(dtype=float),
+                   grid_v1: wp.array(dtype=wp.vec3), grid_m1: wp.array(dtype=float),
+                   grid_g1: wp.array(dtype=wp.vec3), grid_mp: wp.array(dtype=float),
+                   n_grid: int, inv_dx: float, dt: float):
+        """p2g_mat into field 0 or 1 by particle; plus the mass gradient of field 1 (interface normal)
+        and the mass of field-0 particles that are sliding partners."""
+        p = wp.tid()
+        xp = x[p]; mp = m_p[p]; Vp = vol_p[p]; dx = 1.0 / inv_dx
+        Fp = F[p]; J = wp.determinant(Fp)
+        I3 = wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        tau = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        if model[p] == 1:
+            tau = lam_p[p] * J * (J - 1.0) * I3
+        else:
+            Js = wp.max(J, 0.1)
+            tau = mu_p[p] * (Fp @ wp.transpose(Fp) - I3) + lam_p[p] * wp.log(Js) * I3
+        affine = (-4.0 * dt * inv_dx * inv_dx * Vp) * tau + mp * C[p]
+        f = field[p]; pa = partner[p]
+        bx = int(wp.floor(xp[0] * inv_dx - 0.5)); by = int(wp.floor(xp[1] * inv_dx - 0.5)); bz = int(wp.floor(xp[2] * inv_dx - 0.5))
+        fx = xp[0] * inv_dx - float(bx); fy = xp[1] * inv_dx - float(by); fz = xp[2] * inv_dx - float(bz)
+        for di in range(3):
+            gi = bx + di
+            if gi < 0 or gi >= n_grid:
+                continue
+            wx = _bspline_w(fx, di)
+            for dj in range(3):
+                gj = by + dj
+                if gj < 0 or gj >= n_grid:
+                    continue
+                wy = _bspline_w(fy, dj)
+                for dk in range(3):
+                    gk = bz + dk
+                    if gk < 0 or gk >= n_grid:
+                        continue
+                    wz = _bspline_w(fz, dk)
+                    w = wx * wy * wz
+                    flat = gi * n_grid * n_grid + gj * n_grid + gk
+                    dpos = wp.vec3(float(gi) * dx, float(gj) * dx, float(gk) * dx) - xp
+                    mom = w * (mp * v[p] + affine @ dpos)
+                    if f == 1:
+                        wp.atomic_add(grid_v1, flat, mom)
+                        wp.atomic_add(grid_m1, flat, w * mp)
+                        gw = wp.vec3(_bspline_dw(fx, di) * wy * wz, wx * _bspline_dw(fy, dj) * wz,
+                                     wx * wy * _bspline_dw(fz, dk))
+                        # dw/dx_node = -dw/dx_particle: mass gradient at the node, pointing into field 1
+                        wp.atomic_add(grid_g1, flat, (-mp * inv_dx) * gw)
+                    else:
+                        wp.atomic_add(grid_v, flat, mom)
+                        wp.atomic_add(grid_m, flat, w * mp)
+                        if pa != 0:
+                            wp.atomic_add(grid_mp, flat, w * mp)
+
+    @wp.kernel
+    def field_contact(grid_v: wp.array(dtype=wp.vec3), grid_m: wp.array(dtype=float),
+                      grid_v1: wp.array(dtype=wp.vec3), grid_m1: wp.array(dtype=float),
+                      grid_g1: wp.array(dtype=wp.vec3), grid_mp: wp.array(dtype=float),
+                      partner_frac: float, mu: float):
+        """Where both fields have mass: slip (common normal velocity = centre-of-mass value, no separation,
+        tangential velocities kept, optionally Coulomb-damped) if the field-0 mass there is mostly sliding
+        partners, else stick (common velocity). Conserves momentum."""
+        i = wp.tid()
+        m0 = grid_m[i]; m1 = grid_m1[i]
+        if m0 <= 0.0 or m1 <= 0.0:
+            return
+        v0 = grid_v[i]; v1 = grid_v1[i]
+        vcm = (m0 * v0 + m1 * v1) / (m0 + m1)
+        g = grid_g1[i]
+        gl = wp.length(g)
+        if grid_mp[i] < partner_frac * m0 or gl <= 0.0:
+            grid_v[i] = vcm; grid_v1[i] = vcm
+            return
+        n = g / gl
+        vn = wp.dot(vcm, n)
+        t0 = v0 - wp.dot(v0, n) * n
+        t1 = v1 - wp.dot(v1, n) * n
+        if mu > 0.0:
+            # Coulomb: the tangential velocity difference is reduced by at most mu x the normal velocity
+            # change (Bardenhagen et al. 2000 form, both bodies treated as approaching)
+            tcm = (m0 * t0 + m1 * t1) / (m0 + m1)
+            dvn = wp.abs(wp.dot(v1, n) - vn)
+            d0 = t0 - tcm; d1 = t1 - tcm
+            l0 = wp.length(d0); l1 = wp.length(d1)
+            if l0 > 0.0:
+                t0 = tcm + d0 * wp.max(0.0, 1.0 - mu * dvn * (m1 / (m0 + m1)) / l0)
+            if l1 > 0.0:
+                t1 = tcm + d1 * wp.max(0.0, 1.0 - mu * dvn * (m0 / (m0 + m1)) / l1)
+        grid_v[i] = t0 + vn * n
+        grid_v1[i] = t1 + vn * n
+
+    @wp.kernel
+    def g2p_fields(x: wp.array(dtype=wp.vec3), v: wp.array(dtype=wp.vec3), F: wp.array(dtype=wp.mat33),
+                   C: wp.array(dtype=wp.mat33), fixed: wp.array(dtype=int), field: wp.array(dtype=int),
+                   grid_v: wp.array(dtype=wp.vec3), grid_v1: wp.array(dtype=wp.vec3),
+                   n_grid: int, inv_dx: float, dt: float):
+        """SlicerTissue _g2p (same arithmetic), reading the particle's own velocity field."""
+        p = wp.tid()
+        xp = x[p]
+        dx = 1.0 / inv_dx
+        f = field[p]
+        bx = int(wp.floor(xp[0] * inv_dx - 0.5))
+        by = int(wp.floor(xp[1] * inv_dx - 0.5))
+        bz = int(wp.floor(xp[2] * inv_dx - 0.5))
+        fx_x = xp[0] * inv_dx - float(bx)
+        fx_y = xp[1] * inv_dx - float(by)
+        fx_z = xp[2] * inv_dx - float(bz)
+        new_v = wp.vec3(0.0, 0.0, 0.0)
+        new_C = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        for di in range(3):
+            wx = _bspline_w(fx_x, di)
+            gi = bx + di
+            if gi < 0 or gi >= n_grid:
+                continue
+            for dj in range(3):
+                wy = _bspline_w(fx_y, dj)
+                gj = by + dj
+                if gj < 0 or gj >= n_grid:
+                    continue
+                for dk in range(3):
+                    wz = _bspline_w(fx_z, dk)
+                    gk = bz + dk
+                    if gk < 0 or gk >= n_grid:
+                        continue
+                    w = wx * wy * wz
+                    flat = gi * n_grid * n_grid + gj * n_grid + gk
+                    vi = grid_v[flat]
+                    if f == 1:
+                        vi = grid_v1[flat]
+                    xi = wp.vec3(float(gi) * dx, float(gj) * dx, float(gk) * dx)
+                    dpos = xi - xp
+                    new_v = new_v + w * vi
+                    new_C = new_C + (4.0 * inv_dx * inv_dx * w) * wp.outer(vi, dpos)
+        I3 = wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        F[p] = (I3 + dt * new_C) @ F[p]
+        C[p] = new_C
+        if fixed[p] == 0:
+            v[p] = new_v
+            x[p] = xp + dt * new_v
 
     @wp.kernel
     def grid_update(grid_v: wp.array(dtype=wp.vec3), grid_m: wp.array(dtype=float), n_grid: int,
@@ -143,7 +313,9 @@ def make_simulator_class(mpm):
         if j < 0:
             j = 0
         z0 = float(j) * ds
-        z1 = wp.min(float(j + 1) * ds, depth)
+        z1 = float(j + 1) * ds
+        if j == n - 2:                          # last element ends at the tip (length 0.5-1.5 ds)
+            z1 = depth
         f = wp.clamp((z - z0) / wp.max(z1 - z0, 1.0e-9), 0.0, 1.0)
         return W[j] * (1.0 - f) + W[j + 1] * f
 
@@ -192,7 +364,9 @@ def make_simulator_class(mpm):
         if j < 0:
             j = 0
         z0 = float(j) * ds
-        z1 = wp.min(float(j + 1) * ds, depth)
+        z1 = float(j + 1) * ds
+        if j == n - 2:                          # last element ends at the tip (length 0.5-1.5 ds)
+            z1 = depth
         f = wp.clamp((z - z0) / wp.max(z1 - z0, 1.0e-9), 0.0, 1.0)
         wp.atomic_add(Kn, j, k * (1.0 - f)); wp.atomic_add(Kn, j + 1, k * f)
         wp.atomic_add(Bn, j, (k * (1.0 - f)) * a); wp.atomic_add(Bn, j + 1, (k * f) * a)
@@ -303,7 +477,10 @@ def make_simulator_class(mpm):
             self.model = model
             self.device = device or ("cuda:0" if wp.is_cuda_available() else "cpu")
             self.dt = model.stable_dt(cfl)
-            self.damping = damping
+            # velocity damping: simulation.damping_time_s tau (s) -> factor exp(-dt / tau) per step, the same
+            # decay in time on every grid; null = the legacy fixed factor per step (grid-dependent)
+            tau = model.cfg.get("simulation", {}).get("damping_time_s")
+            self.damping = float(np.exp(-self.dt / float(tau))) if tau else damping
             self.ng = model.n_grid
             self.dx = model.dx_mm / 1000.0
             self.inv_dx = 1.0 / self.dx
@@ -324,6 +501,7 @@ def make_simulator_class(mpm):
                 self.grid_v = wp.zeros(self.ng ** 3, dtype=wp.vec3)
                 self.grid_m = wp.zeros(self.ng ** 3, dtype=float)
                 self.sdf = A(model.sdf, float) if model.sdf is not None else None
+                self._init_sliding(model, A)
                 self.sdf_grad = A(model.sdf_grad, wp.vec3) if model.sdf is not None else None
                 self.na = len(model.anchor_p)
                 if self.na:
@@ -338,7 +516,7 @@ def make_simulator_class(mpm):
                 self.tip_counts = wp.zeros(nl, dtype=int)
                 self.tip_msum = wp.zeros(1, dtype=float)
                 self.tip_flag = wp.zeros(n, dtype=int)
-                self.contact = wp.zeros(n, dtype=int)
+                self.contact = wp.zeros(n, dtype=int); self.rel_mask = wp.zeros(n, dtype=int)
                 self.c_acc = wp.zeros(1, dtype=wp.vec3)
                 self.c_macc = wp.zeros(1, dtype=float)
                 self.needle_imp = wp.zeros(2, dtype=float)
@@ -350,10 +528,18 @@ def make_simulator_class(mpm):
             self.cut_lab = np.array([float(cf.get(L["material"], cf.get("default", 0.2))) for L in model.labels])
             self.thresh_np = th
             self.k_contact = float(ncfg.get("contact_stiffness_N_per_mm", 0.5)) * 1000.0   # N/m
+            # after a puncture, the tip force falls from the puncture force to the cutting force over this
+            # much needle travel (crack growth), instead of in one step; 0 = instantly
+            self.release_mm = float(ncfg.get("puncture_release_mm", 0.0))
             # lateral tip contact while pressing: the tip is tied to the tissue point it touched by a
             # lateral spring (factor x k_contact; 0 = off), optionally Coulomb-capped at mu x axial force
             self.k_tip_lat = float(ncfg.get("tip_lateral_stiffness_factor", 1.0)) * self.k_contact
             mu = ncfg.get("tip_friction_coef")
+            # normal reaction of a sloped tissue surface while pressing: lateral force = gain x axial force
+            # x surface slope (tan of the angle between the surface normal and the needle), toward the
+            # side where the surface recedes; slope estimated at touch from the pressed tissue (0 = off)
+            self.normal_gain = float(ncfg.get("tip_normal_reaction", 0.0))
+            self.max_slope = float(ncfg.get("tip_normal_max_slope", 1.0))
             self.mu_tip = None if mu is None else float(mu)
             # size scale s of the tip contact region (cylinder radius 1.5 s, 0.5 s behind to 1.5 s ahead
             # of the tip): fixed in mm so the tissue's resistance to the tip does not change with the grid;
@@ -380,11 +566,26 @@ def make_simulator_class(mpm):
             with wp.ScopedDevice(self.device):
                 for _ in range(n_steps):
                     wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_v, self.grid_m])
-                    wp.launch(p2g_mat, dim=n, inputs=[self.x, self.v, self.F, self.C, self.m_p, self.vol_p,
-                                                      self.mu_p, self.lam_p, self.model_id,
-                                                      self.grid_v, self.grid_m, ng, inv_dx, dt])
+                    if self.sliding:
+                        wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_v1, self.grid_m1])
+                        wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_g1, self.grid_mp])
+                        wp.launch(p2g_fields, dim=n, inputs=[self.x, self.v, self.F, self.C, self.m_p, self.vol_p,
+                                                             self.mu_p, self.lam_p, self.model_id,
+                                                             self.field, self.partner,
+                                                             self.grid_v, self.grid_m, self.grid_v1, self.grid_m1,
+                                                             self.grid_g1, self.grid_mp, ng, inv_dx, dt])
+                        wp.launch(grid_update, dim=ng ** 3, inputs=[self.grid_v1, self.grid_m1, ng, dt, g,
+                                                                    float(self.damping), 2])
+                    else:
+                        wp.launch(p2g_mat, dim=n, inputs=[self.x, self.v, self.F, self.C, self.m_p, self.vol_p,
+                                                          self.mu_p, self.lam_p, self.model_id,
+                                                          self.grid_v, self.grid_m, ng, inv_dx, dt])
                     wp.launch(grid_update, dim=ng ** 3, inputs=[self.grid_v, self.grid_m, ng, dt, g,
                                                                 float(self.damping), 2])
+                    if self.sliding:
+                        wp.launch(field_contact, dim=ng ** 3,
+                                  inputs=[self.grid_v, self.grid_m, self.grid_v1, self.grid_m1, self.grid_g1,
+                                          self.grid_mp, self.partner_frac, self.slide_mu])
                     if self.probe is not None:
                         pr = self.probe
                         c = self.model.ras_to_sim(pr["center_ras"])
@@ -399,8 +600,15 @@ def make_simulator_class(mpm):
                     if self.sdf is not None:
                         wp.launch(grid_sdf_slip, dim=ng ** 3,
                                   inputs=[self.grid_v, self.sdf, self.sdf_grad, float(self.dx)])
-                    wp.launch(mpm._g2p, dim=n, inputs=[self.x, self.v, self.F, self.C, self.fixed,
-                                                       self.grid_v, ng, inv_dx, dt])
+                        if self.sliding:
+                            wp.launch(grid_sdf_slip, dim=ng ** 3,
+                                      inputs=[self.grid_v1, self.sdf, self.sdf_grad, float(self.dx)])
+                    if self.sliding:
+                        wp.launch(g2p_fields, dim=n, inputs=[self.x, self.v, self.F, self.C, self.fixed, self.field,
+                                                             self.grid_v, self.grid_v1, ng, inv_dx, dt])
+                    else:
+                        wp.launch(mpm._g2p, dim=n, inputs=[self.x, self.v, self.F, self.C, self.fixed,
+                                                           self.grid_v, ng, inv_dx, dt])
                     wp.launch(fluid_reset, dim=n, inputs=[self.F, self.model_id])
                     if self.sdf is not None:
                         wp.launch(particle_sdf_project, dim=n,
@@ -424,14 +632,53 @@ def make_simulator_class(mpm):
                 nd.log.append((self.time, nd.depth_mm(), float(imp.sum() / (n_steps * dt)),
                                float(self.needle_force[0]), float(self.needle_force[1]), nd.tip_deflection_mm()))
 
+        def _init_sliding(self, model, A):
+            """Two-field sliding contact (config 'sliding_contact'): field 1 = the body (materials in
+            'body_materials'), field 0 = everything else. Partners = field-0 labels that slide on the body:
+            the structures paired with a body segment in 'sliding_pairs' (name substrings), plus
+            'extra_partner_materials'. Off unless sliding_contact.enabled."""
+            sc = model.cfg.get("sliding_contact", {}) or {}
+            self.sliding = bool(sc.get("enabled", False))
+            self.slide_report = None
+            if not self.sliding:
+                return
+            body_mat = set(sc.get("body_materials", ["prostate"]))
+            body = np.array([L["material"] in body_mat for L in model.labels])
+            body_names = [L["name"].lower() for L, b in zip(model.labels, body) if b]
+            keys = set()
+            for a, b in model.cfg.get("sliding_pairs", []):
+                for x, y in ((a, b), (b, a)):
+                    if any(x.lower() in nm for nm in body_names):
+                        keys.add(y.lower())
+            extra = set(sc.get("extra_partner_materials", []))
+            partner = np.array([(not bb) and (any(k in L["name"].lower() for k in keys) or L["material"] in extra)
+                                for L, bb in zip(model.labels, body)])
+            self.field = A(body[model.label].astype(np.int32), int)
+            self.partner = A(partner[model.label].astype(np.int32), int)
+            self.partner_frac = float(sc.get("partner_fraction", 0.5))
+            self.slide_mu = float(sc.get("friction_coef", 0.0))
+            n3 = self.ng ** 3
+            self.grid_v1 = wp.zeros(n3, dtype=wp.vec3); self.grid_m1 = wp.zeros(n3, dtype=float)
+            self.grid_g1 = wp.zeros(n3, dtype=wp.vec3); self.grid_mp = wp.zeros(n3, dtype=float)
+            self.slide_report = dict(body=[L["name"] for L, b in zip(model.labels, body) if b],
+                                     partners=[L["name"] for L, q in zip(model.labels, partner) if q],
+                                     particles_body=int(body[model.label].sum()), friction=self.slide_mu)
+            model.log(f"[sliding] body {self.slide_report['body']} slides on {self.slide_report['partners']}"
+                      f" (mu {self.slide_mu}); elsewhere it sticks")
+
         def set_needle(self, needle):
             self.needle = needle
             self.on_shaft.zero_(); self.needle_imp.zero_()
             self.captured.zero_(); self.offset.zero_(); self.s0.zero_(); self.Wn.zero_()
             self._F_tip_axial = 0.0
+            self._release = None      # (puncture force N, depth mm at puncture) while the force is released
+            self._open = set()        # labels punctured and not yet left (tissue of that label still at the tip)
             self._tip_lat = None      # (k N/m, target lateral tip position (e1, e2) m) while pressing
             self._a0 = None           # tip position relative to the pressed tissue's centroid at touch (m)
             self.tip_lat_force = np.zeros(3)   # lateral tissue force on the needle tip (N, RAS)
+            self._slope = None        # surface slope vector (lateral, tan) of the pressed structure at touch
+            self.tip_norm_force = np.zeros(3)  # normal-reaction lateral force on the needle tip (N, RAS)
+            self.slope_log = []       # (depth mm, label, slope vector) at each touch
             self.tip_mode, self.tip_label = "free", -1
             self._z_cut_mm = 0.0      # deepest tip depth reached while not pressing (end of the cut track)
             self._tip_imp_acc = 0.0
@@ -455,15 +702,20 @@ def make_simulator_class(mpm):
                                                  wp.vec3(*d), r, back, front, self.tip_flag, self.tip_counts, self.tip_msum])
             c = self.tip_counts.numpy()
             lab = int(np.argmax(c)) if c.max() > 0 else -1
+            # a punctured structure stays open until none of it is left in the tip region: re-entering it
+            # (labels alternate inside a thick or mixed layer) continues the cut instead of a new press
+            self._open = {L for L in self._open if c[L] > 0}
             self._no_contact = self._no_contact + 1 if lab < 0 else 0
             if lab < 0 and self.tip_mode != "press":
                 if self._no_contact > self._free_after:
                     self.tip_mode, self.tip_label = "free", -1
             elif lab >= 0 and (lab != self.tip_label or self.tip_mode == "free") and self.tip_mode != "press":
-                # new structure at the tip: grab the tissue ahead and start pressing
-                self.tip_mode, self.tip_label = "press", lab
-                wp.copy(self.contact, self.tip_flag)
-                self._g0 = None
+                if lab in self._open:                               # back in a structure already punctured
+                    self.tip_mode, self.tip_label = "cut", lab
+                else:                                               # new structure: grab the tissue ahead and press
+                    self.tip_mode, self.tip_label = "press", lab
+                    wp.copy(self.contact, self.tip_flag)
+                    self._g0 = None
             self.mode_log.append((self.time, self.tip_mode, self.tip_label))
             if self.tip_mode != "press":
                 self._z_cut_mm = max(self._z_cut_mm, nd.depth)
@@ -480,14 +732,24 @@ def make_simulator_class(mpm):
                     if self._g0 is None:
                         self._g0 = gap
                         self._a0 = tip_sim - cen
+                        self._slope = self._surface_slope(tip_sim, d, n) if self.normal_gain > 0.0 else None
                     pen = self._g0 - gap                            # tip advance relative to the tissue
                     F = self.k_contact * max(pen, 0.0)
                     if F > 0.0:
                         wp.launch(masked_push, dim=n, inputs=[self.v, self.contact, wp.vec3(*(d * (F * dt / M)))])
                     self._press_lateral(nd, tip_sim, cen, F, M, n, dt)
+                    if self._slope is not None and F > 0.0:
+                        fn = self.normal_gain * F * self._slope          # tissue force on the needle tip (N)
+                        self.tip_norm_force = fn
+                        wp.launch(masked_push, dim=n, inputs=[self.v, self.contact,
+                                                              wp.vec3(*(-fn * dt / M).astype(np.float32))])
                     if F > self.thresh_np[self.tip_label]:
                         self.events.append((self.time, nd.depth_mm(), self.model.labels[self.tip_label]["name"], F))
+                        self._open.add(self.tip_label)
                         self.tip_mode = "cut"
+                        if self.release_mm > 0.0 and F > self._release_left(nd):   # keep loading the punctured tissue
+                            wp.copy(self.rel_mask, self.contact)
+                            self._release = (F, nd.depth, M)
                         self.contact.zero_()
             elif self.tip_mode == "cut" and vna > 0.0 and lab >= 0:
                 M = float(self.tip_msum.numpy()[0])
@@ -495,10 +757,25 @@ def make_simulator_class(mpm):
                     F = float(self.cut_lab[lab])
                     wp.launch(masked_push, dim=n, inputs=[self.v, self.tip_flag, wp.vec3(*(d * (F * dt / M)))])
                 if lab != self.tip_label:                           # crossed into another structure
-                    self.tip_mode, self.tip_label = "press", lab
-                    wp.copy(self.contact, self.tip_flag); self._g0 = None
+                    if lab in self._open:
+                        self.tip_label = lab
+                    else:
+                        self.tip_mode, self.tip_label = "press", lab
+                        wp.copy(self.contact, self.tip_flag); self._g0 = None
+            if self._release is not None:
+                # gradual puncture: the force on the punctured tissue falls linearly to 0 over release_mm of
+                # needle travel (crack growth) instead of vanishing in one step
+                Fp, z0, Mr = self._release
+                frac = (nd.depth - z0) / self.release_mm
+                if frac >= 1.0 or vna < 0.0:
+                    self._release = None
+                else:
+                    Fr = Fp * (1.0 - max(frac, 0.0))
+                    wp.launch(masked_push, dim=n, inputs=[self.v, self.rel_mask, wp.vec3(*(d * (Fr * dt / Mr)))])
+                    F += Fr
             if self.tip_mode != "press":
                 self._tip_lat = None; self._a0 = None; self.tip_lat_force = np.zeros(3)
+                self._slope = None; self.tip_norm_force = np.zeros(3)
             self._tip_imp_acc += F * dt
             self._F_tip_axial = F
             # bevel: lateral force on the needle tip; the opposite force goes to the tissue there
@@ -508,6 +785,29 @@ def make_simulator_class(mpm):
                 if M > 0.0:
                     wp.launch(masked_push, dim=n, inputs=[self.v, self.tip_flag,
                                                           wp.vec3(*(-bdir * nd.bevel_ratio * F * dt / M).astype(np.float32))])
+
+        def _surface_slope(self, tip_sim, d, n):
+            """Slope of the pressed structure's surface at touch, from the segmentation (grid-independent):
+            the tip is mapped back to the reference configuration with the mean displacement of the grabbed
+            tissue, then PelvisModel.surface_slope. Returns the lateral slope vector (RAS == sim axes) or None."""
+            mask = self.contact.numpy().astype(bool)
+            if not mask.any():
+                return None
+            mdl = self.model
+            w = mdl.mass[mask].astype(float)
+            ref = (mdl.ras0[mask] * w[:, None]).sum(0) / w.sum()
+            cur = (mdl.sim_to_ras(self.x.numpy()[mask]) * w[:, None]).sum(0) / w.sum()
+            tip_ref = mdl.sim_to_ras(tip_sim) - (cur - ref)
+            g = mdl.surface_slope(self.tip_label, tip_ref, np.asarray(d, float), max_slope=self.max_slope)
+            self.slope_log.append((self.needle.depth_mm(), self.tip_label, None if g is None else g.copy()))
+            return g
+
+        def _release_left(self, nd):
+            """Force still applied by the current puncture release (N), 0 if none."""
+            if self._release is None:
+                return 0.0
+            Fp, z0, _ = self._release
+            return Fp * max(0.0, 1.0 - (nd.depth - z0) / self.release_mm)
 
         def _press_lateral(self, nd, tip_sim, cen, F, M, n, dt):
             """Lateral tip-tissue contact while pressing. The tip stays tied to the tissue point it
@@ -560,6 +860,8 @@ def make_simulator_class(mpm):
             b2 = np.column_stack([B @ e1, B @ e2])
             _, bv = nd.bevel_dir()
             f_tip = bv * nd.bevel_ratio * self._F_tip_axial
+            if np.any(self.tip_norm_force != 0.0):                   # normal reaction of a sloped surface
+                f_tip = f_tip + np.array([np.dot(self.tip_norm_force, e1), np.dot(self.tip_norm_force, e2)])
             if self._tip_lat is not None:                            # lateral tip contact (implicit)
                 kt, wt = self._tip_lat
                 K[-1] += kt; b2[-1] += kt * wt
@@ -592,6 +894,33 @@ def make_simulator_class(mpm):
         def displacement_mm(self):
             """Particle displacement in RAS mm (sim axes are RAS axes, scaled by 1000)."""
             return (self.x.numpy() - self.model.x0) * 1000.0
+
+        def set_display(self, point_idx, vert_idx, vert_w):
+            """Display buffers on the device. point_idx: particles whose positions are shown (in the
+            order the caller slices them); vert_idx / vert_w (V, k): IDW neighbours and weights of
+            surface vertices. display_data() then returns only these, computed on the device."""
+            dev = self.device
+            self._dp_idx = wp.array(np.asarray(point_idx, np.int32), dtype=int, device=dev)
+            self._dp_out = wp.zeros(len(point_idx), dtype=wp.vec3, device=dev)
+            vi = np.asarray(vert_idx, np.int32).reshape(-1, max(1, np.shape(vert_idx)[-1] if np.ndim(vert_idx) == 2 else 1))
+            self._dv_k = vi.shape[1]
+            self._dv_idx = wp.array(vi, dtype=int, device=dev)
+            self._dv_w = wp.array(np.asarray(vert_w, np.float32).reshape(vi.shape), dtype=float, device=dev)
+            self._dv_out = wp.zeros(len(vi), dtype=wp.vec3, device=dev)
+            if getattr(self, "_x0_d", None) is None:
+                self._x0_d = wp.array(self.model.x0, dtype=wp.vec3, device=dev)
+
+        def display_data(self):
+            """(point positions RAS mm (n, 3), surface vertex displacements mm (V, 3), float32)."""
+            if self._dp_out.shape[0]:
+                wp.launch(gather_vec3, dim=self._dp_out.shape[0], inputs=[self.x, self._dp_idx, self._dp_out],
+                          device=self.device)
+            if self._dv_out.shape[0]:
+                wp.launch(idw_disp, dim=self._dv_out.shape[0],
+                          inputs=[self.x, self._x0_d, self._dv_idx, self._dv_w, self._dv_k, self._dv_out],
+                          device=self.device)
+            pts = self._dp_out.numpy() * np.float32(1000.0) + self.model.origin_ras.astype(np.float32)
+            return pts, self._dv_out.numpy()
 
         def anchor_forces_N(self):
             return self.a_force.numpy() if self.na else np.zeros(0)

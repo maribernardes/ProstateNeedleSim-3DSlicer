@@ -2,11 +2,12 @@
 
     python scripts/run_insertion.py --seg "<segmentation.seg.nrrd>" --slicertissue "<SlicerTissue folder>"
         [--config <json>] [--dx 5] [--device auto|cpu|cuda:0] [--solver mpm_explicit] [--needle-model flexible]
-        [--target R A S] [--roll 180] [--speed 50] [--depth <mm>] [--out insertion.csv]
+        [--target R A S] [--entry R A S] [--guide-gap 2] [--roll 0] [--speed 50] [--depth <mm>] [--out insertion.csv]
 
-Defaults come from the configuration: target = prostate centroid, roll 180 (bevel face
-posterior, sharp point anterior; see README),
-50 mm/s, entry just outside the skin on the I-S line through the target. Device auto = CUDA GPU if
+Defaults come from the configuration: target = prostate centroid, roll 0 (bevel face
+anterior, sharp point posterior; see README),
+50 mm/s, needle guide entry.guide_gap_mm before the skin on the I-S line through the target
+(--entry: on the line from that skin point to the target). Device auto = CUDA GPU if
 available, else CPU; dx = the config default for that device (8 mm CPU, 3 mm GPU).
 """
 import argparse, os, sys, time
@@ -27,6 +28,8 @@ def main():
     ap.add_argument("--needle-model", default="flexible", choices=list(P.NEEDLE_MODELS))
     ap.add_argument("--target", type=float, nargs=3)
     ap.add_argument("--roll", type=float)
+    ap.add_argument("--guide-gap", type=float, help="guide to skin distance along the needle, mm (0 = touching; default: config)")
+    ap.add_argument("--entry", type=float, nargs=3, help="skin entry point R A S: the needle goes from it to the target")
     ap.add_argument("--speed", type=float)
     ap.add_argument("--depth", type=float, help="insertion depth beyond the entry (default: to the target)")
     ap.add_argument("--device", default="auto", help="auto (default), cpu or cuda:0")
@@ -40,22 +43,18 @@ def main():
     model = P.PelvisModel(a.seg, cfg, dx_mm=dx)
     sim = P.create_solver(a.solver, model, a.slicertissue, device=device)
     ncfg = P.needle_config(model.cfg["needle"], a.needle_model, bevel_angle_deg=a.roll, insertion_speed_mm_s=a.speed)
-    d = np.asarray(ncfg.get("entry", {}).get("direction", [0, 0, 1]), float); d /= np.linalg.norm(d)
     if a.target:
         target = np.array(a.target)
     else:
         dt = ncfg.get("default_target", {"segment": "prostate", "offset_mm": [0, 0, 0]})
         target = model.ras0[model._label_particles(dt["segment"])].mean(0) + np.asarray(dt.get("offset_mm", [0, 0, 0]))
-    ec = ncfg.get("entry", {})
-    entry = model.find_skin_entry(target, d, skin=ec.get("skin_segment", "skin"), gap_mm=float(ec.get("gap_mm", 2.0)))
-    if entry is None:
-        entry = model.find_needle_entry(target, d)
+    entry, d, gap = P.plan_guide(model, ncfg, target, a.entry, a.guide_gap, log=print)
     depth = a.depth if a.depth is not None else float(np.dot(target - entry, d))
     needle = P.Needle(ncfg, entry, d)
     sim.set_needle(needle)
     needle.tip_cmd = entry + depth * d
     tracker = P.TissuePoint(model); tracker.attach(target, model.ras0)
-    print(f"target {target.round(1)}, entry {entry.round(1)}, depth {depth:.1f} mm, roll {needle.bevel_deg:.0f}, "
+    print(f"target {target.round(1)}, guide {entry.round(1)} ({gap:.1f} mm before the skin), direction {d.round(3)}, depth {depth:.1f} mm, roll {needle.bevel_deg:.0f}, "
           f"speed {needle.vmax * 1000:.0f} mm/s")
     t = time.time()
     while needle.depth < depth - 0.05:

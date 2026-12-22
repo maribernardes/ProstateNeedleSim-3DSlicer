@@ -4,7 +4,7 @@ Scripted module. The simulation core is in ProstateNeedleSimLib (no Slicer depen
 ProstateNeedleSimLib.scene). Tissue mechanics uses kernels from Steve Pieper's SlicerTissue
 (https://github.com/pieper/SlicerTissue), located through the "SlicerTissue folder" setting.
 """
-import importlib, os
+import importlib, json, os
 
 import ctk, qt, slicer
 from slicer.ScriptedLoadableModule import (ScriptedLoadableModule, ScriptedLoadableModuleWidget,
@@ -129,6 +129,36 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         form.addRow(self.targetReadout)
         self._rasEdited = False
 
+        # --- Needle path (guide) ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Needle path"; setupLay.addWidget(box)
+        form = qt.QFormLayout(box)
+        self.straightRadio = qt.QRadioButton("Straight (config direction, I-S)")
+        self.entryRadio = qt.QRadioButton("Through skin entry point")
+        self.straightRadio.checked = True
+        self.entryGroup = qt.QButtonGroup(); self.entryGroup.addButton(self.straightRadio); self.entryGroup.addButton(self.entryRadio)
+        row = qt.QHBoxLayout(); row.addWidget(self.straightRadio); row.addWidget(self.entryRadio); row.addStretch(1)
+        form.addRow("Path:", row)
+        self.entrySelector = slicer.qMRMLNodeComboBox()
+        self.entrySelector.nodeTypes = ["vtkMRMLMarkupsFiducialNode"]
+        self.entrySelector.noneEnabled = True; self.entrySelector.addEnabled = True
+        self.entrySelector.removeEnabled = False; self.entrySelector.renameEnabled = True
+        self.entrySelector.baseName = "Needle skin entry"
+        self.entrySelector.setMRMLScene(slicer.mrmlScene)
+        self.entrySelector.toolTip = "Point list whose first point is the skin entry point (planning anatomy): the needle goes from it to the target"
+        self.entryPlaceWidget = slicer.qSlicerMarkupsPlaceWidget()
+        self.entryPlaceWidget.setMRMLScene(slicer.mrmlScene)
+        self.entryPlaceWidget.placeMultipleMarkups = slicer.qSlicerMarkupsPlaceWidget.ForcePlaceSingleMarkup
+        self.entryPlaceWidget.buttonsVisible = False; self.entryPlaceWidget.placeButton().show()
+        row = qt.QHBoxLayout(); row.addWidget(self.entrySelector, 1); row.addWidget(self.entryPlaceWidget)
+        form.addRow("Skin entry point:", row)
+        self.guideGapSpin = qt.QDoubleSpinBox(); self.guideGapSpin.setRange(-1.0, 100.0); self.guideGapSpin.setDecimals(1)
+        self.guideGapSpin.setSuffix(" mm"); self.guideGapSpin.singleStep = 1.0
+        self.guideGapSpin.value = -1.0          # lowest value = the configuration's value (shown by _updateGuideGapDefault)
+        self.guideGapSpin.toolTip = ("Distance from the needle guide (template, where the needle is held) to the skin, "
+                                     "along the needle. 0 = guide touching the perineum. The lowest setting uses the configuration's value, "
+                                     "shown with the file and key it comes from.")
+        form.addRow("Guide to skin:", self.guideGapSpin)
+
         # --- Model ---
         box = ctk.ctkCollapsibleButton(); box.text = "Model"; setupLay.addWidget(box)
         form = qt.QFormLayout(box)
@@ -198,11 +228,21 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         # --- Display ---
         box = ctk.ctkCollapsibleButton(); box.text = "Display"; box.collapsed = True; runLay.addWidget(box)
         form = qt.QFormLayout(box)
-        self.particlesCheck = qt.QCheckBox("Particles in 3D view"); self.particlesCheck.checked = True
-        self.surfaces3dCheck = qt.QCheckBox("Deforming surfaces in 3D view"); self.surfaces3dCheck.checked = False
+        self.view3dCombo = qt.QComboBox()
+        for text, key in (("Config default", ""), ("Particles", "particles"), ("Surfaces", "surfaces"), ("Both", "both")):
+            self.view3dCombo.addItem(text, key)
+        self.view3dCombo.toolTip = ("What the 3D view shows: the MPM particles, the deforming segment surfaces "
+                                    "(lighter: particle positions are then not copied from the device), or both. "
+                                    "Slice views always show the deforming surfaces.")
+        self.view3dLabel = qt.QLabel("")
+        row = qt.QHBoxLayout(); row.addWidget(self.view3dCombo); row.addWidget(self.view3dLabel)
+        form.addRow("3D view:", row)
+        self.clipCheck = qt.QCheckBox("Hide tissue behind the needle tip (3D)")
+        self.clipCheck.toolTip = ("Clip the 3D view with a plane through the needle tip, perpendicular to the needle "
+                                  "at the tip: only tissue ahead of the tip is shown. Slice views are not clipped.")
         self.dispCheck = qt.QCheckBox("Colour surfaces by displacement (0-6 mm)")
-        for c in (self.particlesCheck, self.surfaces3dCheck, self.dispCheck):
-            form.addRow(c)
+        form.addRow(self.clipCheck)
+        form.addRow(self.dispCheck)
         self.plotButton = qt.QPushButton("Plot needle forces")
         self.punctureButton = qt.QPushButton("List punctures")
         row = qt.QHBoxLayout(); row.addWidget(self.plotButton); row.addWidget(self.punctureButton)
@@ -226,18 +266,26 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         self.runButton.connect("toggled(bool)", self.onPauseToggled)
         self.resetButton.connect("clicked()", lambda: self._do(lambda sc: sc.reset()))
         self.cleanupButton.connect("clicked()", self.onCleanup)
-        self.particlesCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.show_particles(v), quiet=True))
-        self.surfaces3dCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.show_surfaces_3d(v), quiet=True))
+        self.view3dCombo.connect("currentIndexChanged(int)", self.onView3d)
+        self.clipCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.set_clip_behind_tip(v), quiet=True))
         self.dispCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.color_by("displacement" if v else "segment"), quiet=True))
         self.plotButton.connect("clicked()", lambda: self._do(lambda sc: sc.plot_forces()))
         self.punctureButton.connect("clicked()", self.onPunctures)
         self.rasRadio.connect("toggled(bool)", lambda v: self.onTargetType())
         self.markupSelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda n: self.placeWidget.setCurrentNode(n))
+        self.straightRadio.connect("toggled(bool)", lambda v: self.onEntryType())
+        self.entrySelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda n: self.entryPlaceWidget.setCurrentNode(n))
+        self.onEntryType()
+        self.configPath.connect("currentPathChanged(QString)", lambda p: self._updateGuideGapDefault())
+        self._updateGuideGapDefault()
         self.centroidButton.connect("clicked()", lambda: self.fillCentroid(quiet=False))
         self.segSelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda n: self.fillCentroid(quiet=True, only_if_unset=True))
         self.rasWidget.connect("coordinatesChanged(double*)", lambda *a: setattr(self, "_rasEdited", True))
         self.onTargetType()
         self._updateButtons()
+        # the segmentation selector may already hold a node (e.g. after a module reload), in which case
+        # currentNodeChanged has fired before the connection: fill the default target now
+        self.fillCentroid(quiet=True, only_if_unset=True)
 
     # ---------- helpers ----------
     def _do(self, fn, quiet=False):
@@ -283,6 +331,11 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         target = self._guiTarget()
         if target is None:
             return
+        entry_pt = None
+        if self.entryRadio.checked:
+            entry_pt = self._markupPoint(self.entrySelector, "Path is 'Through skin entry point'")
+            if entry_pt is None:
+                return
         self.statusLabel.text = "Building... (Slicer is busy for a few seconds)"
         slicer.app.processEvents()
         with slicer.util.tryWithErrorDisplay("Could not build the simulation.", waitCursor=True):
@@ -290,13 +343,16 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
                 seg, self.configPath.currentPath, self.tissuePath.currentPath,
                 dx_mm=self.dxSpin.value or None, solver=self.solverCombo.currentData,
                 needle_model=self.needleModelCombo.currentData, target_ras=target,
+                guide_gap_mm=(self.guideGapSpin.value if self.guideGapSpin.value >= 0.0 else None),
+                entry_point_ras=entry_pt,
                 status_callback=self.onStatus, log=print,
-                surfaces_in_3d=self.surfaces3dCheck.checked)
+                view_3d=self.view3dCombo.currentData or None)
             self.rollSpin.blockSignals(True); self.rollSpin.value = int(round(sc.needle.bevel_deg)); self.rollSpin.blockSignals(False)
             self.onRoll(self.rollSpin.value, apply=False)
             self.speedSpin.blockSignals(True); self.speedSpin.value = sc.needle.vmax * 1000.0; self.speedSpin.blockSignals(False)
             self.depthSpin.value = round(sc.target_depth(), 1)
-            sc.show_particles(self.particlesCheck.checked)
+            self._sync_view3d(sc)
+            self.clipCheck.blockSignals(True); self.clipCheck.checked = sc.clip_behind_tip; self.clipCheck.blockSignals(False)
             m = sc.model
             self.modelSummary.text = (f"{self.solverCombo.currentText}, needle: {self.needleModelCombo.currentText}. "
                                       f"{m.n} particles, grid {m.n_grid}^3 at {m.dx_mm:g} mm, on {sc.device}. "
@@ -316,6 +372,33 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         self.centroidButton.enabled = ras
         self.markupSelector.enabled = not ras
         self.placeWidget.enabled = not ras
+
+    def _updateGuideGapDefault(self):
+        """Show the configuration's guide gap, and where it comes from, as the spin box's lowest value."""
+        path = self.configPath.currentPath
+        try:
+            ecfg = json.load(open(path)).get("needle", {}).get("entry", {})
+            key = "guide_gap_mm" if "guide_gap_mm" in ecfg else "gap_mm"
+            g = float(ecfg.get(key, 2.0))
+            src = f"{os.path.basename(path)}: needle.entry.{key}" if key in ecfg else "built-in default"
+            self.guideGapSpin.specialValueText = f"{g:g} mm ({src})"
+        except Exception:
+            self.guideGapSpin.specialValueText = "configuration value (file not readable)"
+
+    def onEntryType(self):
+        on = self.entryRadio.checked
+        self.entrySelector.enabled = on
+        self.entryPlaceWidget.enabled = on
+
+    def _markupPoint(self, selector, what):
+        """First point of the selected point list (RAS mm), or None with a message."""
+        node = selector.currentNode()
+        if node is None or node.GetNumberOfDefinedControlPoints() < 1:
+            slicer.util.warningDisplay(f"{what}: select a point list and place a point first.")
+            return None
+        p = [0.0, 0.0, 0.0]
+        node.GetNthControlPointPositionWorld(0, p)
+        return p
 
     def _guiTarget(self):
         """Active target (RAS mm), or None (with a message) if the markup point is missing."""
@@ -392,9 +475,23 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         text = "\n".join(f"{t * 1e3:7.1f} ms   depth {d:6.1f} mm   {n}   {f:.2f} N" for t, d, n, f in ev) or "No punctures yet."
         slicer.util.infoDisplay(text, windowTitle="Punctures")
 
+    def onView3d(self, index):
+        key = self.view3dCombo.itemData(index)
+        if not key or self.logic.scene is None:
+            return
+        self._do(lambda sc: sc.set_view_3d(key), quiet=True)
+        self._sync_view3d(self.logic.scene)
+
+    def _sync_view3d(self, sc):
+        """Show the mode in use and where it came from (config display.view_3d or this menu)."""
+        self.view3dCombo.blockSignals(True)
+        self.view3dCombo.setCurrentIndex(max(0, self.view3dCombo.findData(sc.view_3d)))
+        self.view3dCombo.blockSignals(False)
+        self.view3dLabel.text = f"({sc.view_3d}, from {sc.view_3d_source})"
+
     def onStatus(self, s):
         self.statusLabel.text = (
-            f"{'Running' if s['running'] else 'Paused'}  |  simulated time {s['time_ms']:.0f} ms  |  {s['ms_per_step']:.1f} ms/step\n"
+            f"{'Running' if s['running'] else 'Paused'}  |  simulated time {s['time_ms']:.0f} ms  |  {s['ms_per_step']:.1f} ms/step x {s['steps_per_tick']}  |  display {s['display_ms']:.0f} ms\n"
             f"Depth {s['depth_mm']:.1f} / {s['planned_depth_mm']:.1f} mm (planned)  |  tip: {s['tip_mode']} in {s['tip_structure']}\n"
             f"Tip force {s['tip_force_N']:.2f} N  |  friction {s['friction_N']:.2f} N  |  punctures {s['punctures']}\n"
             f"Tip deflection {s['deflection_mm']:.2f} mm  |  to target {s['to_target_mm']:.1f} mm "

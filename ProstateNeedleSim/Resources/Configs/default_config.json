@@ -181,10 +181,10 @@
     },
     "skin": {
       "model": "neohookean",
-      "E": 60000.0,
+      "E": 240000.0,
       "nu": 0.45,
       "rho": 1100.0,
-      "_note": "PLACEHOLDER, thickness-scaled: modelled E = real E x (real thickness / modelled thickness); e.g. ~120 kPa x (2 mm / 4 mm). Stiffer skin shortens the explicit time step."
+      "_note": "CALIBRATED (Dec 2026) as an equivalent modulus of the segmented perineal 'skin' layer (7.5-12 mm thick along the needle path, i.e. skin + subcutis), so that the skin indentation before puncture matches Podder et al. 2006 in vivo force-depth curves (17G peak ~13 mm, 18G ~25 mm; single insertions read from Figs. 3a/4a): puncture at 15.8 mm (8 mm grid) / 17.9 mm (3 mm) incl. the 2 mm guide gap. Was 60 kPa (placeholder): 27 / 32 mm. Stiffer skin shortens the explicit time step (~2x cost)."
     }
   },
   "anchor_defaults": {
@@ -379,9 +379,17 @@
       "obturator internus"
     ]
   ],
-  "_sliding_note": "sliding_pairs are not enforced yet (needs multi-field contact); recorded for phase 2. Bone is always slip-only.",
+  "_sliding_note": "sliding_pairs lists anatomical sliding interfaces. Only the pairs of the body in sliding_contact (the prostate) are enforced, by two-field MPM contact (sliding_contact); bone is always slip-only.",
+  "sliding_contact": {
+    "enabled": true,
+    "body_materials": ["prostate"],
+    "extra_partner_materials": ["fascia"],
+    "partner_fraction": 0.5,
+    "friction_coef": 0.5,
+    "_note": "Two-field MPM contact (Dec 2026). Field 1 = particles of body_materials, field 0 = the rest. Where both fields meet, if most of the field-0 mass at the node is a sliding partner (structures paired with the body in sliding_pairs, plus extra_partner_materials) the interface slips: common normal velocity (no separation, no penetration), tangential velocity Coulomb-damped (friction_coef); elsewhere the fields stick (= the single-field solver, checked to 0.001 mm). The fascia filler is a partner because it lies between the prostate and its segmented neighbours almost everywhere (periprostatic fat/fascia); anchors (puboprostatic ligaments, bladder neck, urethra) still act across the interface. CALIBRATED: friction_coef so that the prostate's coronal rotation per mm of lateral needle offset matches Lagerburg et al. 2005 (0.26 deg/mm, no locking needles; magnitude only, sign convention not matched): 8 mm grid mu 0.5 -> 0.25 deg/mm; 3 mm grid mu 0.2 (profile override) -> 0.26. Without sliding: 0.14 / 0.125; frictionless: 1.4 (8 mm). The friction effect depends on the grid because the contact band is about one cell wide."
+  },
   "needle": {
-    "_about": "17G flexible needle (Euler-Bernoulli beam, clamped at the template). Tip: press -> puncture (puncture_force_N) -> cut (cutting_force_N). Shaft: lateral springs + axial stick-slip friction (friction_N_per_mm). Force values CALIBRATED (8 mm grid, default target) so that the max axial force before the prostate (14.1 N) and inside the prostate (10.4 N) match Podder et al. 2006 (17G in vivo: 13.75 +/- 3.40 N and 9.20 +/- 3.70 N); friction is uniform along the shaft as measured by Kataoka et al. 2002 (canine prostate). Per-structure puncture values other than skin are NOT individually calibrated. See README 'Calibration'.",
+    "_about": "17G flexible needle (Euler-Bernoulli beam, clamped at the template). Tip: press -> puncture (puncture_force_N) -> cut (cutting_force_N). Shaft: lateral springs + axial stick-slip friction (friction_N_per_mm). Force values CALIBRATED (default target, Dec 2026: skin E 240 kPa, skin puncture 12.5 N, 3 mm puncture release) so that the max axial force before the prostate (8 mm grid 14.4 N, 3 mm 14.7 N) and inside the prostate (11.5 / 11.6 N) match Podder et al. 2006 (17G in vivo: 13.75 +/- 3.40 N and 9.20 +/- 3.70 N), with the skin punctured after ~14-16 mm of indentation (Podder Figs. 3a/4a: peak at ~13 mm 17G, ~25 mm 18G); friction is uniform along the shaft as measured by Kataoka et al. 2002 (canine prostate). Per-structure puncture values other than skin are NOT individually calibrated. See README 'Calibration'.",
     "gauge": 17,
     "outer_diameter_mm": 1.473,
     "inner_diameter_mm": 1.067,
@@ -391,9 +399,10 @@
     "element_mm": 2.5,
     "_element_note": "beam element length (clamped at the template, free at the tip)",
     "bevel_lateral_ratio": 0.2,
-    "bevel_angle_deg": 180.0,
+    "bevel_angle_deg": 0.0,
     "bevel_deflection": "toward_point",
-    "_bevel_note": "bevel_angle_deg = needle roll = tip orientation alpha of Ma et al. (IEEE EMBC 2025): direction the bevel FACE looks, 0 = 12 o'clock (anterior), clockwise as seen from the operator looking toward the tip (90 = 3 o'clock = patient left); the sharp point is at alpha + 180. Default 180 = face posterior, sharp point anterior (the orientation used for the force calibration). Lateral tip force = bevel_lateral_ratio (PLACEHOLDER) x axial tip force, toward the sharp point ('toward_point', away from the bevel face) or 'toward_face'.",
+    "_bevel_ratio_note": "bevel_lateral_ratio 0.2 is NOT calibrated (placeholder; mean path radius ~3300 mm at 8 mm, ~2600 mm at 3 mm, deviation ~2-3 mm toward the sharp point). Fitting it to the mean in-tissue path radius of Moreira et al. 2018 (1447 mm) needs 0.5 (8 mm) / 0.4 (3 mm), but then the model's 4-7 mm deviation always points toward the sharp point whatever the target side (paired test, 4 rolls x 6 offsets), while Ma et al. 2025 (231 insertions) found the target side, not the tip orientation, predicts the deviation direction. So the clinical curvature likely has sources other than the bevel; 0.5 / 0.4 are an upper bound for the bevel. Revisit when anatomical lateral sources are modelled.",
+    "_bevel_note": "bevel_angle_deg = needle roll = tip orientation alpha of Ma et al. (IEEE EMBC 2025): direction the bevel FACE looks, 0 = 12 o'clock (anterior), clockwise as seen from the operator looking toward the tip (90 = 3 o'clock = patient left); the sharp point is at alpha + 180. Default 0 = face anterior, sharp point posterior (forces were calibrated at 180; the bevel lateral force does not change the axial force calibration, checked at 0). Lateral tip force = bevel_lateral_ratio (PLACEHOLDER) x axial tip force, toward the sharp point ('toward_point', away from the bevel face) or 'toward_face'.",
     "default_target": {
       "segment": "prostate",
       "offset_mm": [
@@ -405,13 +414,13 @@
     },
     "entry": {
       "skin_segment": "skin",
-      "gap_mm": 2.0,
+      "guide_gap_mm": 2.0,
       "direction": [
         0.0,
         0.0,
         1.0
       ],
-      "_note": "needle starts gap_mm outside the skin on the straight I->S line through the target"
+      "_note": "needle guide (= template, where the beam is clamped) guide_gap_mm before the outer skin surface along the needle (0 = touching the perineum), on the straight line along `direction` through the target, or on the line from a chosen skin entry point to the target. PLACEHOLDER 2 mm: a value from the BWH robot cohort (Moreira et al. 2018 measured it per insertion but do not report its distribution) is pending. Older configs: gap_mm"
     },
     "lateral_stiffness_factor": 1.0,
     "_lateral_note": "tissue-needle lateral spring per captured particle = factor x E_tissue x h / particles per slice",
@@ -425,14 +434,19 @@
     "axial_stiffness_factor": 1.0,
     "_axial_note": "axial stick-slip friction: each captured particle is tied to the needle by an axial spring (factor x lateral spring) capped at friction_N_per_mm (Coulomb); stick displacement before slip = cap / spring",
     "contact_stiffness_N_per_mm": 5.0,
+    "puncture_release_mm": 3.0,
+    "_release_note": "after a puncture the force on the punctured tissue falls linearly to zero over this much needle travel (crack growth) instead of in one step, so the stored indentation energy is not released as a kick. 3 mm: Podder et al. 2006 Fig. 4a (17G in vivo) falls from the 17.8 N peak to ~11 N over ~3 mm (read from the plot). 0 = instant (before Dec 2026). A punctured structure also stays open (no new press) until none of it is left at the tip.",
     "_contact_note": "penalty spring between the tip and the tissue it presses on, before puncture",
-    "tip_lateral_stiffness_factor": 0.0,
+    "tip_lateral_stiffness_factor": 1.0,
+    "tip_normal_reaction": 0.0,
+    "tip_normal_max_slope": 1.0,
+    "_tip_normal_note": "normal reaction of a sloped tissue surface while pressing (Dec 2026, OFF by default): lateral force on the tip = gain x axial tip force x surface slope (tan of the angle between the surface normal and the needle, capped at tip_normal_max_slope), toward the side where the surface recedes; the opposite force goes to the pressed tissue. The slope comes from the segmentation at the touch point (Gaussian-smoothed label, sigma 2 mm), so it does not depend on the grid. It acts only if the tip can slide: needs a finite tip_friction_coef (with null the stick spring cancels it). Test (8 mm, gain 1, mu 0.1/0.3): prostate slope is outward for +/-10 mm targets (0.84 / 0.41), but the final lateral error changes by <= 0.7 mm and not always outward. Not calibrated.",
     "tip_friction_coef": null,
-    "_tip_lateral_note": "lateral tip contact while pressing (before puncture): the tip is tied to the tissue point it touched by a lateral spring = factor x contact_stiffness (0 = off: no lateral tip support, the behaviour before Dec 2026). tip_friction_coef mu: lateral force capped at mu x axial tip force, beyond which the tip slides on the tissue; null = no slip. OFF by default until calibrated with the guide gap: with factor 1 (stick), 8 mm max force in the prostate rises 11.7 -> 14.4 N and the 3 mm skin puncture moves 32 -> 50 mm (peak press force 13.7 N, just under the 14 N threshold).",
+    "_tip_lateral_note": "lateral tip contact while pressing (before puncture): the tip is tied to the tissue point it touched by a lateral spring = factor x contact_stiffness (0 = off). tip_friction_coef mu: lateral force capped at mu x axial tip force, beyond which the tip slides; null = no slip. ON (1.0) since Dec 2026: with the single-puncture, release and beam-node fixes it leaves the calibration unchanged (8 mm: 14.3 / 11.5 N, skin at 14.9 mm; 3 mm: 14.3 / 11.5 N, 16.2 mm); peak lateral tip force 4-5 N. Factor and mu NOT calibrated (no lateral data): with them the tip stays within 0.2 mm of its touch point at skin puncture.",
     "puncture_force_N": {
       "default": 2.0,
       "fascia": 0.5,
-      "skin": 14.0,
+      "skin": 12.5,
       "prostate": 3.0,
       "urethra": 2.0,
       "bowel": 2.0,
@@ -488,7 +502,17 @@
     "hide_2d": [
       "fascia"
     ],
-    "_note": "segments (name substrings) whose particles / deforming outlines start hidden"
+    "opacity_3d": {
+      "skin": 0.15
+    },
+    "markup_glyph_size_mm": 1.0,
+    "view_3d": "particles",
+    "clip_behind_tip": false,
+    "max_particles_3d": 100000,
+    "tick_budget_ms": 80.0,
+    "idle_ms": 10,
+    "refresh_ms": 250,
+    "_note": "segments (name substrings) whose particles / deforming outlines start hidden. markup_glyph_size_mm: absolute size of the target and entry markers in mm (Slicer's default is relative, 3% of the view). opacity_3d: 3D opacity by segment name substring (the skin segment is a closed shell around the whole field of view and would hide everything inside). view_3d: what the 3D view shows: particles, surfaces (the deforming segment surfaces; lighter, no particle positions copied) or both; slice views always show the surfaces. clip_behind_tip: 3D view shows only the tissue ahead of a plane through the needle tip, perpendicular to the needle at the tip. max_particles_3d: at most this many particles drawn in 3D (every k-th; the simulation uses all). tick_budget_ms: solver time between display updates (steps per update sized to it), refresh_ms: screen refresh at most this often (each refresh costs Slicer 0.1-0.3 s at 3 mm; the solver keeps running in between). Tip clipping moves its plane only after 0.5 mm / 1 deg of tip motion (each move re-clips all models). idle_ms: pause after each update so Slicer and the desktop get the GPU (none made the windows flicker; 20 ms with a 30 ms budget was flicker-free but slow); only the particles the display needs are copied from the device."
   },
   "boundary": {
     "pin_mm": 6.0,
@@ -500,13 +524,13 @@
     "profiles": {
       "8": {
         "calibrated": true,
-        "note": "Base values: run r4_a (8 mm grid, CPU, Dec 2026) vs Podder et al. 2006: max force before the prostate 14.1 N, in the prostate 10.4 N.",
+        "note": "Base values (Dec 2026, GPU, default target, sliding on): max force before the prostate 14.7 N, in the prostate 11.5 N (Podder et al. 2006: 13.75 +/- 3.40 / 9.20 +/- 3.70); skin punctured at 14.9 mm incl. the 2 mm guide gap; prostate rotation 0.25 deg/mm (Lagerburg 0.26).",
         "overrides": {}
       },
       "3": {
-        "calibrated": false,
-        "note": "Base values with the fixed tip/capture sizes (4 mm). Default target, GPU, Dec 2026, shaft capture limited to the cut track: max force before the prostate 14.0 N, in the prostate 13.0 N (8 mm: 13.9 / 11.7; Podder et al. 2006: 13.75 +/- 3.40 / 9.20 +/- 3.70); skin punctured at 32 mm (8 mm: 27 mm). OPEN: on the headless off-centre path the skin punctures at 63 mm (8 mm: 40 mm).",
-        "overrides": {}
+        "calibrated": true,
+        "note": "Override: sliding friction 0.2 (the contact band scales with the grid). Dec 2026, GPU, default target: max force before the prostate 14.4 N, in the prostate 11.6 N (Podder 13.75 +/- 3.40 / 9.20 +/- 3.70); skin punctured at 16.2 mm; prostate rotation 0.26 deg/mm (Lagerburg 0.26). Grid convergence (before sliding/bevel changes): 3 mm within 0.4 mm / 0.1 N of 2 mm. Cost: dt 31 us, ~4.5 min per insertion on an RTX 4090.",
+        "overrides": {"sliding_contact": {"friction_coef": 0.2}}
       }
     }
   }
