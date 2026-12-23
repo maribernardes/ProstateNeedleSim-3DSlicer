@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="410" viewBox="0 0 780 410" font-family="Helvetica, Arial, sans-serif">
+<defs>
+  <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#222"/></marker>
+  <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c0392b"/></marker>
+  <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2e8b57"/></marker>
+  <marker id="aho" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d4881c"/></marker>
+</defs>
+<rect width="780" height="410" fill="#ffffff"/>
+<text x="390" y="24" font-size="14" text-anchor="middle" fill="#222" font-weight="bold">Tip contact cycle, repeated for every structure</text>
+<text x="130" y="50" font-size="13" text-anchor="middle" fill="#222" font-weight="bold">1. press</text>
+<rect x="20" y="60" width="230" height="150" fill="#fafafa" stroke="#ddd"/>
+<path d="M140,62 L140,110 Q165,135 140,160 L140,208 L248,208 L248,62 Z" fill="#f6e3d8" stroke="#e9c4b0" stroke-width="2"/>
+<polyline points="30.0,135.0 148.0,135.0" fill="none" stroke="#3a6ea5" stroke-width="4" stroke-linecap="round"/>
+<polygon points="148.0,132.8 160.0,137.2 148.0,137.2" fill="#3a6ea5"/>
+<line x1="180" y1="135" x2="215" y2="135" stroke="#c0392b" stroke-width="2" marker-end="url(#ahr)"/>
+<text x="135" y="228" font-size="11" text-anchor="middle" fill="#222" font-weight="normal">surface pushed ahead of the tip</text>
+<text x="135" y="243" font-size="11" text-anchor="middle" fill="#c0392b" font-weight="normal">force = contact stiffness x indentation</text>
+<line x1="253" y1="135" x2="272" y2="135" stroke="#888" stroke-width="2" marker-end="url(#ah)"/>
+<text x="385" y="50" font-size="13" text-anchor="middle" fill="#222" font-weight="bold">2. puncture</text>
+<rect x="275" y="60" width="230" height="150" fill="#fafafa" stroke="#ddd"/>
+<path d="M395,62 L395,118 L409,132 L399,138 L409,150 L395,160 L395,208 L503,208 L503,62 Z" fill="#f6e3d8" stroke="#e9c4b0" stroke-width="2"/>
+<polyline points="285.0,135.0 409.0,135.0" fill="none" stroke="#3a6ea5" stroke-width="4" stroke-linecap="round"/>
+<polygon points="409.0,132.8 421.0,137.2 409.0,137.2" fill="#3a6ea5"/>
+<text x="390" y="228" font-size="11" text-anchor="middle" fill="#222" font-weight="normal">force reaches the structure's</text>
+<text x="390" y="243" font-size="11" text-anchor="middle" fill="#c0392b" font-weight="normal">puncture threshold: it opens</text>
+<line x1="508" y1="135" x2="527" y2="135" stroke="#888" stroke-width="2" marker-end="url(#ah)"/>
+<text x="640" y="50" font-size="13" text-anchor="middle" fill="#222" font-weight="bold">3. cut</text>
+<rect x="530" y="60" width="230" height="150" fill="#fafafa" stroke="#ddd"/>
+<rect x="650" y="62" width="108" height="146" fill="#f6e3d8" stroke="#e9c4b0" stroke-width="2"/>
+<polyline points="540.0,135.0 720.0,135.0" fill="none" stroke="#3a6ea5" stroke-width="4" stroke-linecap="round"/>
+<polygon points="720.0,132.8 732.0,137.2 720.0,137.2" fill="#3a6ea5"/>
+<line x1="679" y1="128" x2="661" y2="128" stroke="#d4881c" stroke-width="1.4" marker-end="url(#aho)"/>
+<line x1="704" y1="128" x2="686" y2="128" stroke="#d4881c" stroke-width="1.4" marker-end="url(#aho)"/>
+<line x1="750" y1="135" x2="738" y2="135" stroke="#c0392b" stroke-width="2" marker-end="url(#ahr)"/>
+<text x="645" y="228" font-size="11" text-anchor="middle" fill="#222" font-weight="normal">tip cuts at a constant force;</text>
+<text x="645" y="243" font-size="11" text-anchor="middle" fill="#d4881c" font-weight="normal">shaft friction grows with depth</text>
+<line x1="70" y1="392" x2="730" y2="392" stroke="#222" stroke-width="1.2" marker-end="url(#ah)"/>
+<line x1="70" y1="392" x2="70" y2="292" stroke="#222" stroke-width="1.2" marker-end="url(#ah)"/>
+<text x="730" y="407" font-size="11" text-anchor="end" fill="#222" font-weight="normal">depth</text>
+<text x="64" y="288" font-size="11" text-anchor="start" fill="#222" font-weight="normal">axial force</text>
+<polyline points="70.0,392.0 80.0,392.0 86.0,391.3 92.0,389.9 98.0,387.9 104.0,385.5 110.0,382.8 116.0,379.6 122.0,376.2 128.0,372.4 134.0,368.3 140.0,364.0 146.0,359.3 152.0,354.5 158.0,349.3 164.0,344.0 170.0,338.4 176.0,332.5 182.0,326.5 188.0,320.2 194.0,313.7 200.0,307.0 225.0,362.0 320.0,354.0 320.0,354.0 325.0,351.8 330.0,349.6 335.0,347.4 340.0,345.2 345.0,343.0 350.0,340.8 355.0,338.6 360.0,336.4 365.0,334.2 370.0,332.0 385.0,350.0 490.0,342.0 490.0,342.0 494.5,339.8 499.0,337.6 503.5,335.4 508.0,333.2 512.5,331.0 517.0,328.8 521.5,326.6 526.0,324.4 530.5,322.2 535.0,320.0 550.0,336.0 710.0,326.0" fill="none" stroke="#c0392b" stroke-width="2"/>
+<text x="202" y="302" font-size="11" text-anchor="middle" fill="#888" font-weight="normal">skin</text>
+<text x="370" y="326" font-size="11" text-anchor="middle" fill="#888" font-weight="normal">muscle / membrane</text>
+<text x="535" y="314" font-size="11" text-anchor="middle" fill="#888" font-weight="normal">prostate capsule</text>
+<text x="230" y="380" font-size="10" text-anchor="start" fill="#888" font-weight="normal" font-style="italic">drop spread over a few mm</text>
+</svg>

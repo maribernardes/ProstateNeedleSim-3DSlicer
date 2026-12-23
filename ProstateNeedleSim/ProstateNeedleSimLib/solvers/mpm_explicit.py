@@ -534,13 +534,28 @@ def make_simulator_class(mpm):
             # lateral tip contact while pressing: the tip is tied to the tissue point it touched by a
             # lateral spring (factor x k_contact; 0 = off), optionally Coulomb-capped at mu x axial force
             self.k_tip_lat = float(ncfg.get("tip_lateral_stiffness_factor", 1.0)) * self.k_contact
+            # cut-direction tip constraint (CP16, experimental, 0 = off): while cutting, the tip is tied by a
+            # lateral spring (factor x k_contact) to an anchor that advances along the tip's own tangent, so the
+            # tip cuts along its direction instead of moving sideways freely through uncut tissue (nonholonomic
+            # tip, Webster et al. IJRR 2006); the opposite force goes to the tissue at the tip
+            self.k_tip_cut = float(ncfg.get("tip_cut_tangent_factor", 0.0)) * self.k_contact
             mu = ncfg.get("tip_friction_coef")
             # normal reaction of a sloped tissue surface while pressing: lateral force = gain x axial force
             # x surface slope (tan of the angle between the surface normal and the needle), toward the
             # side where the surface recedes; slope estimated at touch from the pressed tissue (0 = off)
-            self.normal_gain = float(ncfg.get("tip_normal_reaction", 0.0))
+            # both may be a number (all structures) or a dict by material with "default" (like the puncture
+            # forces): the tip can slide more easily on some structures (e.g. skin) than on others
+            def per_label(v, dflt):
+                if isinstance(v, dict):
+                    vals = [v.get(L["material"], v.get("default", dflt)) for L in model.labels]
+                else:
+                    vals = [v] * len(model.labels)
+                return [None if x is None else float(x) for x in vals]
+            self.gain_lab = [0.0 if g is None else g for g in per_label(ncfg.get("tip_normal_reaction", 0.0), 0.0)]
+            self.normal_gain = max(self.gain_lab) if self.gain_lab else 0.0      # > 0: some structure reacts
             self.max_slope = float(ncfg.get("tip_normal_max_slope", 1.0))
-            self.mu_tip = None if mu is None else float(mu)
+            self.mu_lab = per_label(mu, None)
+            self.mu_tip = None
             # size scale s of the tip contact region (cylinder radius 1.5 s, 0.5 s behind to 1.5 s ahead
             # of the tip): fixed in mm so the tissue's resistance to the tip does not change with the grid;
             # null = particle spacing (grid-dependent, the behaviour of the 8 mm calibration, where s = 4 mm)
@@ -675,6 +690,10 @@ def make_simulator_class(mpm):
             self._open = set()        # labels punctured and not yet left (tissue of that label still at the tip)
             self._tip_lat = None      # (k N/m, target lateral tip position (e1, e2) m) while pressing
             self._a0 = None           # tip position relative to the pressed tissue's centroid at touch (m)
+            self._cut_w = None        # cut-direction anchor (e1, e2) m, and the depth (mm) it refers to
+            self._cut_z = None
+            self._tip_cut = None      # (k N/m, anchor (e1, e2) m) while cutting
+            self.tip_cut_force = np.zeros(3)   # cut-direction lateral force on the needle tip (N, RAS)
             self.tip_lat_force = np.zeros(3)   # lateral tissue force on the needle tip (N, RAS)
             self._slope = None        # surface slope vector (lateral, tan) of the pressed structure at touch
             self.tip_norm_force = np.zeros(3)  # normal-reaction lateral force on the needle tip (N, RAS)
@@ -732,14 +751,16 @@ def make_simulator_class(mpm):
                     if self._g0 is None:
                         self._g0 = gap
                         self._a0 = tip_sim - cen
-                        self._slope = self._surface_slope(tip_sim, d, n) if self.normal_gain > 0.0 else None
+                        self.mu_tip = self.mu_lab[self.tip_label]
+                        self._gain = self.gain_lab[self.tip_label]
+                        self._slope = self._surface_slope(tip_sim, d, n) if self._gain > 0.0 else None
                     pen = self._g0 - gap                            # tip advance relative to the tissue
                     F = self.k_contact * max(pen, 0.0)
                     if F > 0.0:
                         wp.launch(masked_push, dim=n, inputs=[self.v, self.contact, wp.vec3(*(d * (F * dt / M)))])
                     self._press_lateral(nd, tip_sim, cen, F, M, n, dt)
                     if self._slope is not None and F > 0.0:
-                        fn = self.normal_gain * F * self._slope          # tissue force on the needle tip (N)
+                        fn = self._gain * F * self._slope                # tissue force on the needle tip (N)
                         self.tip_norm_force = fn
                         wp.launch(masked_push, dim=n, inputs=[self.v, self.contact,
                                                               wp.vec3(*(-fn * dt / M).astype(np.float32))])
@@ -776,6 +797,7 @@ def make_simulator_class(mpm):
             if self.tip_mode != "press":
                 self._tip_lat = None; self._a0 = None; self.tip_lat_force = np.zeros(3)
                 self._slope = None; self.tip_norm_force = np.zeros(3)
+            self._cut_constraint(nd, n, dt)
             self._tip_imp_acc += F * dt
             self._F_tip_axial = F
             # bevel: lateral force on the needle tip; the opposite force goes to the tissue there
@@ -785,6 +807,27 @@ def make_simulator_class(mpm):
                 if M > 0.0:
                     wp.launch(masked_push, dim=n, inputs=[self.v, self.tip_flag,
                                                           wp.vec3(*(-bdir * nd.bevel_ratio * F * dt / M).astype(np.float32))])
+
+        def _cut_constraint(self, nd, n, dt):
+            """Cut-direction tip constraint (see k_tip_cut): anchor advanced along the tip tangent."""
+            if self.k_tip_cut <= 0.0 or self.tip_mode != "cut" or nd.w.shape[0] < 2:
+                self._cut_w = None; self._tip_cut = None; self.tip_cut_force = np.zeros(3)
+                return
+            w_tip = nd.w[-1].astype(float)
+            if self._cut_w is None:
+                self._cut_w = w_tip.copy(); self._cut_z = nd.depth
+            elif nd.depth > self._cut_z:
+                self._cut_w = self._cut_w + (nd.depth - self._cut_z) / 1000.0 * nd.theta[-1].astype(float)
+                self._cut_z = nd.depth
+            self._tip_cut = (self.k_tip_cut, self._cut_w.copy())
+            e1, e2 = nd.basis()
+            rel = (w_tip - self._cut_w)
+            f_tissue = self.k_tip_cut * (rel[0] * e1 + rel[1] * e2)     # needle pushes the tissue toward the tip
+            self.tip_cut_force = -f_tissue
+            M = float(self.tip_msum.numpy()[0])
+            if M > 0.0 and np.any(f_tissue != 0.0):
+                wp.launch(masked_push, dim=n, inputs=[self.v, self.tip_flag,
+                                                      wp.vec3(*(f_tissue * dt / M).astype(np.float32))])
 
         def _surface_slope(self, tip_sim, d, n):
             """Slope of the pressed structure's surface at touch, from the segmentation (grid-independent):
@@ -865,6 +908,9 @@ def make_simulator_class(mpm):
             if self._tip_lat is not None:                            # lateral tip contact (implicit)
                 kt, wt = self._tip_lat
                 K[-1] += kt; b2[-1] += kt * wt
+            if self._tip_cut is not None:                            # cut-direction tip constraint (implicit)
+                kc, wc = self._tip_cut
+                K[-1] += kc; b2[-1] += kc * wc
             w, th = nd.beam.solve(z, K, b2, f_tip)
             nd.z, nd.w, nd.theta = z, w, th
             Wworld = np.zeros((self.nmax, 3), np.float32)

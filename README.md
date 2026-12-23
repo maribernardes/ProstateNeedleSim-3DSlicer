@@ -38,7 +38,7 @@ The module has two tabs. **1. Setup** holds the configuration: Inputs, Target, M
    - The readout shows the structure, the planned (undeformed) and current positions, how far the target has moved, the entry and the planned depth.
 3. **Needle path** (Setup). The needle guide (template) holds the needle; the needle bends freely beyond it.
    - Path: **Straight** (the configuration's direction, I–S, through the target) or **Through skin entry point** (place a point on the perineum; the needle goes from it to the target, so the entry angle follows).
-   - Guide to skin: distance from the guide to the skin along the needle; 0 = guide touching the perineum. The lowest setting shows and uses the configuration's value with its source, e.g. "2 mm (default_config.json: needle.entry.guide_gap_mm)" (2 mm is a placeholder).
+   - Guide to skin: distance from the guide to the skin along the needle; 0 = guide touching the perineum. The lowest setting shows and uses the configuration's value with its source, e.g. "5 mm (default_config.json: needle.entry.guide_gap_mm)" (5 mm is an estimate, not measured).
    - Console, while the needle is withdrawn: `slicer.prostateNeedleSim.set_guide_gap(mm)`, `.set_entry_point([R, A, S])` or `.set_entry_point(None)`.
 4. **Model** (Setup)
    - Tissue model: choose from the solver registry.
@@ -79,6 +79,7 @@ ProstateNeedleSim-3DSlicer/
     Resources/Configs/default_config.json   anatomy, materials, attachments, needle, entry, default target
     Testing/Python/test_headless.py   headless checks (beam, rest stability, insertion)
   scripts/run_insertion.py            headless insertion run -> force log CSV
+  docs/                               schematic figures used in this README
 ```
 
 ## CPU and GPU
@@ -109,10 +110,44 @@ python ProstateNeedleSim/Testing/Python/test_headless.py --seg <seg.nrrd> --slic
 python scripts/run_insertion.py --seg <seg.nrrd> --slicertissue <SlicerTissue> --roll 90 --speed 20 --out run.csv
 ```
 
-## Model summary
+## How it works
 
-- **Tissue:** explicit MLS-MPM with a neo-Hookean material per structure, including fascia (a filler for everything inside the body) and skin. The bladder is a wall around a weakly compressible urine core. Bone is a rigid, frictionless, impenetrable surface (signed distance field). Anchors (springs) are placed only where the configuration lists an anatomical attachment. The prostate can slide on its surroundings (two-field MPM contact: no separation, Coulomb friction; `sliding_contact`), except where it is attached. Tissue cut by the image field of view is pinned.
-- **Needle:** Euler–Bernoulli beam (cubic Hermite elements) clamped at the template, solved quasi-statically each step. Lateral tissue springs capture the tissue along the shaft and keep the track cut by the tip. Axial stick-slip friction: each captured particle is tied to the needle by an axial spring, capped at the Coulomb limit `friction_N_per_mm`; beyond it the tissue slides along the shaft. The tip cycles press → puncture → cut per structure (penalty contact; puncture threshold and cutting force per material), with a bevel lateral force toward the sharp point. While pressing, the tip is also held laterally by the tissue point it touched (a spring, `tip_lateral_stiffness_factor`; not calibrated), so it cannot slide freely across the skin.
+The simulator couples two models that exchange forces at every time step: a deformable tissue and a flexible needle. Each mechanism below is a simple physical model chosen to reproduce one observed behaviour of a real needle in tissue. The config keys that control it are given in brackets.
+
+### Tissue
+
+- **Material point method (MPM).** The segmented anatomy is filled with particles. Each particle carries the elastic material of its structure (neo-Hookean: it stiffens under large strain and recovers its shape when unloaded). Every step, the particles' momentum is transferred to a background grid, the grid is advanced explicitly in time, and the grid velocity is interpolated back to the particles. Large deformations need no remeshing.
+- **Every voxel is tissue.** Unsegmented tissue inside the body is a soft filler (fascia/fat), and the perineum has a skin layer. The bladder is an elastic wall around a nearly incompressible fluid core (urine), so it changes shape but keeps its volume.
+- **Bone** is rigid and frictionless. Tissue cannot enter it but can slide along it.
+- **Attachments** (ligaments, the bladder neck, the urethra, ...) are springs placed only where the configuration lists an anatomical attachment, never just because two structures touch (`attachments`). Tissue cut by the image's field of view is pinned.
+- **Organ sliding.** The prostate moves in its own velocity field, separate from its surroundings (two-field contact). At the interface the two sides share the normal velocity (no gap, no overlap), and the tangential slip is resisted by Coulomb friction. This lets the gland rotate and shift inside its fascia rather than drag all its neighbours along (`sliding_contact`).
+
+### Needle shaft
+
+<p align="center"><img src="docs/needle_beam.svg" width="720" alt="Needle as a beam clamped at the guide, held by springs to the track it has cut"></p>
+
+- **Elastic beam.** The needle is a thin steel tube modelled as an Euler–Bernoulli beam (cubic Hermite elements), clamped at the guide (template). It is solved quasi-statically each step: it bends as much as the loads on it require. The guide sits a short distance before the skin (`entry.guide_gap_mm`). An optional clearance lets the needle shift and tilt inside a round guide hole (`guide_play_mm`, `guide_tilt_deg`; off by default).
+- **Tissue support: a beam on an elastic foundation.** Tissue within a few millimetres of the shaft is captured by lateral springs, but only along the track the tip has actually cut. Each spring remembers where the tissue was when it was cut, so the tissue keeps the needle in its path and the needle pushes back on the tissue when it bends.
+- **Friction: stick-slip.** Each captured tissue point is also tied to the shaft by an axial spring. Up to a Coulomb limit it sticks and is dragged along (tissue is pulled inward by the needle); beyond the limit it slips. The total friction therefore grows with the length of needle in tissue.
+
+### Needle tip
+
+<p align="center"><img src="docs/tip_cycle.svg" width="720" alt="Press, puncture and cut phases with a sketch of the axial force"></p>
+
+- **Press → puncture → cut, once per structure.** When the tip reaches a new structure, it grabs the tissue ahead and pushes it (a penalty contact: force proportional to how far the tip has advanced into it). The surface tents, and the force rises until it reaches the structure's puncture threshold. The structure then opens and the force drops over a few millimetres of travel, as a crack grows rather than vanishing at once. Inside it, the tip cuts at a constant force. Each layer crossed adds a new peak, which gives the familiar saw-tooth force profile. A structure stays open until the tip has fully left it, so a thick or mixed layer is punctured once.
+- **Bevel.** The bevelled tip is asymmetric: the tissue pushes harder on the bevel face, so the tip is driven sideways toward the sharp point. This is a lateral tip force proportional to the axial tip force (`bevel_lateral_ratio`). The roll angle sets its direction.
+
+<p align="center"><img src="docs/tip_slide.svg" width="720" alt="The pressing tip slides along a sloped surface toward where it recedes"></p>
+
+- **Sliding on sloped surfaces before puncture.** A tissue surface is rarely perpendicular to the needle. While pressing, the contact force has a lateral component along the surface normal, proportional to the axial force and to the surface slope (`tip_normal_reaction`). The slope is taken from the segmentation where the tip touches. The tip is held to the touch point by a lateral spring, like a static friction contact. Once the lateral force exceeds the friction limit (`tip_friction_coef` × axial force) the tip slides, toward where the surface recedes. On convex structures crossed off the midline, such as the prostate or the pelvic floor, that is outward, toward the target's side.
+
+<p align="center"><img src="docs/cut_direction.svg" width="720" alt="Without the constraint the needle straightens after puncture; with it the tip keeps its new direction"></p>
+
+- **The tip cuts along its own direction.** A sharp tip can move forward easily but resists being pushed sideways through tissue it has not cut. This is the idea behind nonholonomic needle-steering models. While cutting, the tip is tied by a lateral spring to an anchor that advances along the tip's own tangent (`tip_cut_tangent_factor`). Without it, the bent needle would spring back to straight after each puncture, wiping out any slide gained while pressing. With it, a slide becomes a lasting change of direction, as does the bending from the bevel. This is how anatomy, and not only the bevel, steers the needle in the model.
+
+### Target and outputs
+
+- **The target is a material point.** It is placed in the planning anatomy and moves with the tissue. The needle goes to the depth planned when Insert is pressed, so the remaining tip-to-target distance is the targeting error: needle deflection plus target motion. The simulator reports both separately.
 
 ## Calibration
 
@@ -130,7 +165,7 @@ The default configuration (`Resources/Configs/default_config.json`) was calibrat
 | Fascia (filler) E | 20 kPa | fat 18–24 kPa (breast fat; Krouskop et al. 1998), used as a proxy |
 | Prostate coronal rotation per mm of lateral needle offset | 0.25 °/mm (8 mm grid, sliding friction 0.5), 0.26 °/mm (3 mm, friction 0.2) | 0.26 °/mm, R² 0.41 (Lagerburg et al. 2005, without locking needles; magnitude compared, sign conventions not matched) |
 | Bevel deflection | toward the sharp point | net transverse load on the bevel face (Misra et al. 2010, Fig. 1) |
-| In-tissue path radius of curvature (bevel ratio 0.2, not calibrated) | ~3300 mm, ~2600 mm | 1447 ± 1356 mm, 18G transperineal biopsy needles (Moreira et al. 2018). Reaching it with the bevel alone (ratio 0.5 / 0.4) makes the deviation follow the roll for every target, contrary to Ma et al. 2025, so the bevel is left uncalibrated. |
+| In-tissue path radius of curvature (bevel ratio 0.2, not calibrated; measured before the cut-direction tip and tip sliding were turned on, not re-measured) | ~3300 mm, ~2600 mm | 1447 ± 1356 mm, 18G transperineal biopsy needles (Moreira et al. 2018). Reaching it with the bevel alone (ratio 0.5 / 0.4) makes the deviation follow the roll for every target, contrary to Ma et al. 2025, so the bevel is left uncalibrated. |
 
 The skin puncture threshold (12.5 N) and the skin layer stiffness set the first peak and how far the skin is indented before it. Shaft friction sets the rise inside the perineum and prostate. Other per-structure puncture thresholds (muscle 3 N, membrane 4 N, prostate capsule 3 N) and cutting forces are **not individually calibrated**: Podder et al. report only the two maxima. The force after the skin puncture is lower in the model (about 3–4 N median between 20 and 60 mm) than in Podder's single 17G curve (8–11 N); not calibrated.
 
@@ -154,7 +189,8 @@ References:
 ## Known limitations
 
 - **Prostate displacement is only partly calibrated.** The sliding friction is fitted to the mean rotation slope of Lagerburg et al. 2005 (a brachytherapy setting with a transrectal probe, which the model does not include). Translation is not calibrated: the target moves 2.5–3.3 mm superiorly (Taschereau et al. 2000 report about 4.7 mm mean axial seed misplacement, a different quantity). Only the prostate slides; the other `sliding_pairs` (bladder–rectum, levator–rectum, ...) are not enforced.
-- **Lateral deviation toward the target side** (Ma et al. 2025) is not reproduced: the lateral component of the targeting error stays below about 0.5 mm for targets 10 mm off the midline. An optional normal reaction of sloped tissue surfaces at the pressing tip (`tip_normal_reaction`, off) adds less than 1 mm.
+- **Lateral deviation toward the target side** (Ma et al. 2025) is reproduced qualitatively but not calibrated. Tip sliding on sloped surfaces plus the cut-direction tip give a lateral deviation that follows the target side and does not depend on the roll: about 1.5 mm for targets 10 mm off the prostate centre, against about ±2.8 mm from the bevel at rolls 90°/270°. The sliding gain, tip friction and cut-direction stiffness are not measured values. The deviation also depends on which structures this patient's paths cross (larger to the right than to the left here).
+- **Guide.** The needle is rigidly clamped at the guide by default, so it deviates very little at the skin entry (well under 1 mm); clinical entry deviations of a few millimetres would need guide compliance or clearance (`guide_play_mm`, `guide_tilt_deg`; off, values unknown).
 - The skin layer stiffness is an equivalent value fitted to the indentation depth of single in-vivo force curves; no direct measurement of skin indentation at puncture was found.
 - Tissues are elastic: no viscoelastic relaxation (Kataoka et al. 2002 show force decay when the needle stops) and no velocity dependence.
 - Fascia and skin properties are proxies: fascia uses breast fat, and skin uses a thickness-scaled placeholder.
@@ -163,7 +199,7 @@ References:
 ## Open issues
 
 - **[CALIBRATION-TODO] Prostate translation.** Find direct in-vivo displacement data (TRUS/MRI prostate translation during transperineal insertion) to check the 2.5–3.3 mm superior motion.
-- **Lateral deviation sources.** The model does not reproduce the target-side deviation reported by Ma et al. 2025; candidates not modelled: a needle–guide gap, the patient's pelvic floor tension, and the other sliding interfaces.
+- **Lateral deviation.** Calibrate the tip sliding and cut-direction parameters, then the bevel ratio, against clinical deviation magnitudes and path curvature; add the other sliding interfaces and pelvic floor tension.
 
 ## Acknowledgements and licence
 

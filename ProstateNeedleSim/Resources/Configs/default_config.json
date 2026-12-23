@@ -414,13 +414,13 @@
     },
     "entry": {
       "skin_segment": "skin",
-      "guide_gap_mm": 2.0,
+      "guide_gap_mm": 5.0,
       "direction": [
         0.0,
         0.0,
         1.0
       ],
-      "_note": "needle guide (= template, where the beam is clamped) guide_gap_mm before the outer skin surface along the needle (0 = touching the perineum), on the straight line along `direction` through the target, or on the line from a chosen skin entry point to the target. PLACEHOLDER 2 mm: a value from the BWH robot cohort (Moreira et al. 2018 measured it per insertion but do not report its distribution) is pending. Older configs: gap_mm"
+      "_note": "needle guide (= template, where the beam is clamped) guide_gap_mm before the outer skin surface along the needle (0 = touching the perineum), on the straight line along `direction` through the target, or on the line from a chosen skin entry point to the target. 5 mm (Dec 2026, was 2 mm): low end of the 5-10 mm guide-to-skin distance typical of the clinical setup (user estimate, not measured). With the clamped needle the gap barely matters (CP16 test, 8 mm grid, R+-10: 2 -> 10 mm changes the lateral error by <= 0.5 mm, entry deviation <= 0.09 mm). A value from the BWH robot cohort (Moreira et al. 2018 measured it per insertion but do not report its distribution) is pending. Older configs: gap_mm"
     },
     "lateral_stiffness_factor": 1.0,
     "_lateral_note": "tissue-needle lateral spring per captured particle = factor x E_tissue x h / particles per slice",
@@ -437,11 +437,16 @@
     "puncture_release_mm": 3.0,
     "_release_note": "after a puncture the force on the punctured tissue falls linearly to zero over this much needle travel (crack growth) instead of in one step, so the stored indentation energy is not released as a kick. 3 mm: Podder et al. 2006 Fig. 4a (17G in vivo) falls from the 17.8 N peak to ~11 N over ~3 mm (read from the plot). 0 = instant (before Dec 2026). A punctured structure also stays open (no new press) until none of it is left at the tip.",
     "_contact_note": "penalty spring between the tip and the tissue it presses on, before puncture",
+    "guide_play_mm": 0.0,
+    "guide_tilt_deg": 0.0,
+    "_guide_play_note": "needle play in the guide (Dec 2026): at the guide the needle may shift laterally by up to guide_play_mm and tilt by up to guide_tilt_deg (clearance of the needle in the guide hole, template or robot compliance); round clearance: the lateral offset stays within a circle of radius guide_play_mm and the tilt within a cone of half-angle guide_tilt_deg (exact constrained solve); inside it the needle is free. 0 / 0 = rigid clamp (default). NOT calibrated: no measured clearance for the BWH guide.",
     "tip_lateral_stiffness_factor": 1.0,
-    "tip_normal_reaction": 0.0,
+    "tip_cut_tangent_factor": 0.05,
+    "_tip_cut_note": "cut-direction tip (Dec 2026, ON: 0.05; 0 = off): while cutting, the tip is tied by a lateral spring (factor x contact_stiffness) to an anchor that advances along the tip's own tangent, so the tip cuts along its direction (nonholonomic tip, Webster et al. IJRR 2006) instead of moving sideways freely through uncut tissue; the opposite force goes to the tissue at the tip. A lateral tip offset gained while pressing (slide on a sloped surface) then persists as a change of needle direction. With the sliding below it gives a target-side lateral deviation of ~1.5 mm at 10 mm offset, independent of roll (0.2 gives ~3 mm); it also reduces the bevel-only deflection. Axial forces unchanged. Factor not calibrated (no direct data).",
+    "tip_normal_reaction": 1.0,
     "tip_normal_max_slope": 1.0,
-    "_tip_normal_note": "normal reaction of a sloped tissue surface while pressing (Dec 2026, OFF by default): lateral force on the tip = gain x axial tip force x surface slope (tan of the angle between the surface normal and the needle, capped at tip_normal_max_slope), toward the side where the surface recedes; the opposite force goes to the pressed tissue. The slope comes from the segmentation at the touch point (Gaussian-smoothed label, sigma 2 mm), so it does not depend on the grid. It acts only if the tip can slide: needs a finite tip_friction_coef (with null the stick spring cancels it). Test (8 mm, gain 1, mu 0.1/0.3): prostate slope is outward for +/-10 mm targets (0.84 / 0.41), but the final lateral error changes by <= 0.7 mm and not always outward. Not calibrated.",
-    "tip_friction_coef": null,
+    "_tip_normal_note": "normal reaction of a sloped tissue surface while pressing (Dec 2026, ON: gain 1): lateral force on the tip = gain x axial tip force x surface slope (tan of the angle between the surface normal and the needle, capped at tip_normal_max_slope), toward the side where the surface recedes; the opposite force goes to the pressed tissue. The slope comes from the segmentation at the touch point (Gaussian-smoothed label, sigma 2 mm), so it does not depend on the grid. It acts only if the tip can slide (finite tip_friction_coef). Both gain and tip_friction_coef may be a number or a dict by material with 'default'. Not calibrated.",
+    "tip_friction_coef": 0.3,
     "_tip_lateral_note": "lateral tip contact while pressing (before puncture): the tip is tied to the tissue point it touched by a lateral spring = factor x contact_stiffness (0 = off). tip_friction_coef mu: lateral force capped at mu x axial tip force, beyond which the tip slides; null = no slip. ON (1.0) since Dec 2026: with the single-puncture, release and beam-node fixes it leaves the calibration unchanged (8 mm: 14.3 / 11.5 N, skin at 14.9 mm; 3 mm: 14.3 / 11.5 N, 16.2 mm); peak lateral tip force 4-5 N. Factor and mu NOT calibrated (no lateral data): with them the tip stays within 0.2 mm of its touch point at skin puncture.",
     "puncture_force_N": {
       "default": 2.0,

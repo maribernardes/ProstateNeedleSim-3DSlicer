@@ -14,8 +14,14 @@ class NeedleBeam:
     targets times stiffness, f_tip (2,) lateral force at the tip node.
     """
 
-    def __init__(self, EI, ds):
+    def __init__(self, EI, ds, play_m=0.0, tilt_rad=0.0):
         self.EI, self.ds = float(EI), float(ds)
+        # guide play: at the guide (node 0) the needle may shift laterally by up to play_m and tilt by up to
+        # tilt_rad (clearance of the needle in the guide hole); inside the clearance it is free (a negligible
+        # spring keeps the system solvable), at the limit a stiff wall. Round clearance, both axes together:
+        # a circle for the offset, a cone for the tilt. 0 / 0 = rigid clamp (w = theta = 0).
+        self.play, self.tilt = float(play_m), float(tilt_rad)
+        self.k_free_w, self.k_free_t = 1.0, 1e-5            # N/m, N m/rad: free inside the clearance
 
     def nodes(self, depth):
         if depth <= 1e-9:
@@ -50,10 +56,53 @@ class NeedleBeam:
         F = np.zeros((ndof, 2))
         F[0::2] += b
         F[2 * (n - 1)] += f_tip
-        free = np.arange(2, ndof)                          # clamp node 0: w = theta = 0
         sol = np.zeros((ndof, 2))
-        sol[free] = np.linalg.solve(K[np.ix_(free, free)], F[free])
-        return sol[0::2], sol[1::2]
+        if self.play <= 0.0 and self.tilt <= 0.0:
+            free = np.arange(2, ndof)                      # rigid clamp at node 0: w = theta = 0
+            sol[free] = np.linalg.solve(K[np.ix_(free, free)], F[free])
+            return sol[0::2], sol[1::2]
+        return self._solve_play(K, F, n)
+
+    def _solve_play(self, K, F, n):
+        """Round clearance at the guide: offset w0 (2,) with |w0| <= play (a circle) and tilt theta0 (2,) with
+        |theta0| <= tilt (a cone). Exact: the beam is condensed onto the guide dofs (Schur complement S, 2 x 2,
+        the same for both lateral axes because K is), then the convex problem
+            min 1/2 q^T S q - g^T q,  q = (w0, theta0) per axis,  |w0| <= play, |theta0| <= tilt
+        is solved by block coordinate descent: for a fixed tilt the best offset is the free optimum projected
+        on the circle (S isotropic in the two axes), and vice versa; converges to the exact minimiser."""
+        nd = 2 * n
+        r = np.arange(2, nd)
+        Krr = K[np.ix_(r, r)]
+        rhs = np.column_stack([K[r, 0], K[r, 1], F[r, 0], F[r, 1]])
+        sol = np.linalg.solve(Krr, rhs)
+        Y, Z = sol[:, :2], sol[:, 2:]                     # response to unit guide dofs; to the loads
+        S = K[:2, :2] - K[:2, r] @ Y                      # 2 x 2: [[s_ww, s_wt], [s_wt, s_tt]]
+        S = S + np.diag([self.k_free_w, self.k_free_t])
+        G = F[:2, :] - K[:2, r] @ Z                       # rows (w, theta), columns (axis 0, axis 1)
+        sww, swt, stt = S[0, 0], S[0, 1], S[1, 1]
+        gw, gt = G[0], G[1]
+
+        def proj(v, lim):
+            if lim <= 0.0:
+                return np.zeros(2)
+            rr = np.linalg.norm(v)
+            return v if rr <= lim else v * (lim / rr)
+
+        qw = getattr(self, "_qw", np.zeros(2)); qt = getattr(self, "_qt", np.zeros(2))   # warm start
+        qw, qt = proj(qw, self.play), proj(qt, self.tilt)
+        for _ in range(2000):
+            qw_new = proj((gw - swt * qt) / sww, self.play)
+            qt_new = proj((gt - swt * qw_new) / stt, self.tilt)
+            done = (np.linalg.norm(qw_new - qw) <= 1e-12 + 1e-9 * self.play and
+                    np.linalg.norm(qt_new - qt) <= 1e-12 + 1e-9 * self.tilt)
+            qw, qt = qw_new, qt_new
+            if done:
+                break
+        self._qw, self._qt = qw, qt
+        x = np.zeros((nd, 2))
+        x[0], x[1] = qw, qt
+        x[r] = Z - Y @ np.vstack([qw, qt])
+        return x[0::2], x[1::2]
 
 
 class Needle:
@@ -84,7 +133,9 @@ class Needle:
         I = np.pi / 64.0 * ((od * 1e-3) ** 4 - (idm * 1e-3) ** 4)
         self.EI = E * I
         self.ds_mm = float(cfg.get("element_mm", 2.5))
-        self.beam = NeedleBeam(self.EI, self.ds_mm / 1000.0)
+        self.beam = NeedleBeam(self.EI, self.ds_mm / 1000.0,
+                               play_m=float(cfg.get("guide_play_mm", 0.0)) / 1000.0,
+                               tilt_rad=np.radians(float(cfg.get("guide_tilt_deg", 0.0))))
         self.vmax = float(cfg.get("insertion_speed_mm_s", cfg.get("max_speed_mm_s", 50.0))) / 1000.0   # m/s
         self.wmax = np.radians(float(cfg.get("max_turn_deg_s", 30.0)))
         self.bevel_ratio = float(cfg.get("bevel_lateral_ratio", 0.2))
@@ -237,7 +288,7 @@ def plan_guide(model, ncfg, target_ras, entry_point_ras=None, guide_gap_mm=None,
             d = v / np.linalg.norm(v)
         elif log:
             log("Entry point coincides with the target: using the default direction")
-    g = guide_gap_mm if guide_gap_mm is not None else ecfg.get("guide_gap_mm", ecfg.get("gap_mm", 2.0))
+    g = guide_gap_mm if guide_gap_mm is not None else ecfg.get("guide_gap_mm", ecfg.get("gap_mm", 5.0))
     g = max(0.0, float(g))
     e = model.find_skin_entry(t, d, skin=ecfg.get("skin_segment", "skin"), gap_mm=g)
     if e is None:

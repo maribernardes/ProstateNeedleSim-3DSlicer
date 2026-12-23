@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="320" viewBox="0 0 780 320" font-family="Helvetica, Arial, sans-serif">
+<defs>
+  <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#222"/></marker>
+  <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c0392b"/></marker>
+  <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2e8b57"/></marker>
+  <marker id="aho" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d4881c"/></marker>
+</defs>
+<rect width="780" height="320" fill="#ffffff"/>
+<text x="390" y="24" font-size="14" text-anchor="middle" fill="#222" font-weight="bold">While pressing: the tip can slide on a sloped surface</text>
+<polygon points="300,50 420,50 420,272 226,272" fill="#f6e3d8" stroke="#e9c4b0" stroke-width="2"/>
+<text x="410" y="70" font-size="12" text-anchor="end" fill="#888" font-weight="normal">structure</text>
+<polyline points="40.0,240.0 244.3,205.0" fill="none" stroke="#9db7d6" stroke-width="3" stroke-linecap="round"/>
+<text x="40" y="258" font-size="11" text-anchor="start" fill="#6f8fb5" font-weight="normal">path without sliding</text>
+<circle cx="248.3" cy="205" r="3.5" fill="#2e8b57"/>
+<text x="258.33333333333337" y="221" font-size="11" text-anchor="start" fill="#2e8b57" font-weight="normal">touch point</text>
+<polyline points="40.0,214.0 257.7,165.0" fill="none" stroke="#3a6ea5" stroke-width="4" stroke-linecap="round"/>
+<polygon points="257.2,162.9 269.9,164.5 258.1,167.1" fill="#3a6ea5"/>
+<polyline points="259.7,169.0 257.7,173.8 252.8,175.1 259.0,180.9 250.5,180.7 256.7,186.5 248.1,186.3 254.4,192.1 245.8,191.9 248.3,196.2 246.3,201.0" fill="none" stroke="#2e8b57" stroke-width="1.5"/>
+<line x1="255.66666666666669" y1="161" x2="184.49166666666667" y2="137.3" stroke="#222" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="180.49166666666667" y="153.3" font-size="11" text-anchor="end" fill="#222" font-weight="normal">surface normal</text>
+<line x1="259.6666666666667" y1="157" x2="259.6666666666667" y2="103" stroke="#c0392b" stroke-width="2.2" marker-end="url(#ahr)"/>
+<text x="269.6666666666667" y="99" font-size="12" text-anchor="start" fill="#c0392b" font-weight="normal">lateral reaction</text>
+<text x="269.6666666666667" y="113" font-size="11" text-anchor="start" fill="#c0392b" font-weight="normal">= gain x tip force x slope</text>
+<text x="30" y="292" font-size="11" text-anchor="start" fill="#2e8b57" font-weight="normal">a lateral spring holds the tip to the touch point, up to a friction limit (friction x tip force);</text>
+<text x="30" y="307" font-size="11" text-anchor="start" fill="#2e8b57" font-weight="normal">beyond it the tip slides toward where the surface recedes</text>
+<text x="610" y="52" font-size="12" text-anchor="middle" fill="#222" font-weight="bold">seen along the needle (convex structure)</text>
+<ellipse cx="610" cy="175" rx="105" ry="85" fill="#f6e3d8" stroke="#e9c4b0" stroke-width="2"/>
+<line x1="610" y1="70" x2="610" y2="285" stroke="#888" stroke-dasharray="4,4"/>
+<text x="616" y="82" font-size="11" text-anchor="start" fill="#888" font-weight="normal">midline</text>
+<circle cx="540" cy="175" r="5" fill="#3a6ea5"/>
+<line x1="540" y1="175" x2="502" y2="175" stroke="#c0392b" stroke-width="2.2" marker-end="url(#ahr)"/>
+<circle cx="680" cy="175" r="5" fill="#3a6ea5"/>
+<line x1="680" y1="175" x2="718" y2="175" stroke="#c0392b" stroke-width="2.2" marker-end="url(#ahr)"/>
+<text x="610" y="283" font-size="11" text-anchor="middle" fill="#222" font-weight="normal">off-centre needles slide outward,</text>
+<text x="610" y="297" font-size="11" text-anchor="middle" fill="#222" font-weight="normal">toward the target's side</text>
+</svg>
