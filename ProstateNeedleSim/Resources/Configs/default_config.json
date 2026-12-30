@@ -187,10 +187,43 @@
       "_note": "CALIBRATED (Dec 2026) as an equivalent modulus of the segmented perineal 'skin' layer (7.5-12 mm thick along the needle path, i.e. skin + subcutis), so that the skin indentation before puncture matches Podder et al. 2006 in vivo force-depth curves (17G peak ~13 mm, 18G ~25 mm; single insertions read from Figs. 3a/4a): puncture at 15.8 mm (8 mm grid) / 17.9 mm (3 mm) incl. the 2 mm guide gap. Was 60 kPa (placeholder): 27 / 32 mm. Stiffer skin shortens the explicit time step (~2x cost)."
     }
   },
+  "refinement": {
+    "enabled": false,
+    "levels": 3,
+    "path_radius_mm": [
+      15.0,
+      45.0
+    ],
+    "structures": {
+      "prostate": [
+        5.0,
+        25.0
+      ]
+    },
+    "particle_margin_mm": 1.5,
+    "_note": "multi-level grid (Gao et al. 2017 adaptive GIMP, as octree lattices with constrained ghost nodes; validated Dec 2026 against the uniform 3 mm grid; on by default in the 3 mm profile, off at 8 mm). levels: number of grid levels; the finest has the grid spacing dx, each next level doubles it (3 levels at dx 3: 3 / 6 / 12 mm). Cells within path_radius_mm[k] of the planned needle path (skin entry - 10 mm to the target + beyond_target_mm) are at level k or finer; beyond the last radius, the coarsest level. structures: segment name substring -> margins (mm) within which that structure's surroundings are at level 0, 1, ... (the whole structure is at level 0). particle_margin_mm: room for particle motion when choosing a particle's level (its GIMP domain, +-half a cell of its level, must stay in cells of that level or coarser). moment_correction: APIC moment term in the level restriction (exact affine transfer; without it the tip deflection drops 1.64 -> 1.36 mm). anchor_normalize: scale each attachment to the total stiffness of the uniform finest-spacing model. Dec 2026, 3 mm, default target: 172 k particles (uniform 2.97 M), within 0.1 N / 0.5 mm / 0.1 mm of the uniform 3 mm model in forces, punctures, centroid and deflection (15/45 mm; 6 mm level to only 30 mm or a 10 mm fine tube: deflection -0.4 mm).",
+    "beyond_target_mm": 20.0,
+    "moment_correction": true,
+    "anchor_normalize": true,
+    "_note_default": "enabled false here (base = 8 mm, where coarse levels would be 16/32 mm); the 3 mm profile turns it on."
+  },
+  "simulation": {
+    "max_wave_speed_m_s": 15.0,
+    "_max_wave_speed_note": "selective mass scaling: a material with a faster P-wave than this gets the density that brings it down to the cap (stiffness unchanged). The time step is set by the fastest material: with 15 m/s only the skin (E 240 kPa, 29 m/s) is scaled, x 3.7, and dt doubles. Checked at 8 mm, 50 mm/s: forces -4.5 / +1.5 %, prostate motion +4 %, same skin puncture depth, needle deflection 0.98 -> 1.36 mm (the deflection varies as much between 5 and 50 mm/s). null = off.",
+    "mass_scaling": {
+      "enabled": true,
+      "reference_speed_mm_s": 50.0,
+      "max_scale": 100.0,
+      "_note": "quasi-static speed-up. For a needle slower than reference_speed_mm_s, every particle mass is multiplied by s = (reference / speed)^2 (at most max_scale) and the time step grows by sqrt(s). This is exactly the unscaled model with the needle at reference_speed_mm_s: insertions slower than that run in the same number of steps per mm, and behave like the reference speed. The forces were calibrated at 50 mm/s; between 5 and 50 mm/s the unscaled model changes forces and prostate motion by < 5% (needle deflection ~30%). Updated automatically when the speed changes."
+    },
+    "needle_every": null,
+    "needle_interval_us": 130.0,
+    "_note_needle_coupling": "needle coupling interval: the needle (tip contact, shaft springs, beam solve) is updated every k MPM steps with k x dt impulses, which divides its host-side cost by k. needle_every: fixed k (null = from needle_interval_us: the most steps within that unscaled time, at least 1). 130 us gives k = 2 at 3 mm (dt 60 us: forces within 0.1 N of k = 1, uniform and multi-level) and k = 1 at 8 mm (dt 160 us; k = 2 there gave +0.5 N before the prostate; k = 4 at 3 mm +1.2 N)."
+  },
   "anchor_defaults": {
     "radius_mm": 3.0,
-    "stiffness_per_particle": 50.0,
-    "_note": "radius_mm: particles of the structure within this distance of the target are attached. stiffness in N/m per attached particle (spring to its initial position for rigid targets, to the nearest target particle for soft targets)"
+    "stiffness_kPa_per_mm": 44.4,
+    "_note": "radius_mm: particles of the structure within this distance of the target are attached (at least one particle spacing for a rigid target, 1.5 spacings for a soft one, so no attachment loses its springs on a coarse grid). stiffness_kPa_per_mm: stiffness per unit attachment area (traction in kPa per mm of displacement), split over the attached particles by their volume and the band thickness, so an attachment's total stiffness is the same on every grid. 44.4 keeps the former 50 N/m per spring for rigid targets on the 3 mm grid (soft targets there: +33%). Springs go to the initial position for rigid targets, to the nearest target particle for soft targets. Legacy: stiffness_per_particle (N/m per spring, grid-dependent) is still read if given."
   },
   "attachments": [
     {
@@ -382,11 +415,15 @@
   "_sliding_note": "sliding_pairs lists anatomical sliding interfaces. Only the pairs of the body in sliding_contact (the prostate) are enforced, by two-field MPM contact (sliding_contact); bone is always slip-only.",
   "sliding_contact": {
     "enabled": true,
-    "body_materials": ["prostate"],
-    "extra_partner_materials": ["fascia"],
+    "body_materials": [
+      "prostate"
+    ],
+    "extra_partner_materials": [
+      "fascia"
+    ],
     "partner_fraction": 0.5,
-    "friction_coef": 0.5,
-    "_note": "Two-field MPM contact (Dec 2026). Field 1 = particles of body_materials, field 0 = the rest. Where both fields meet, if most of the field-0 mass at the node is a sliding partner (structures paired with the body in sliding_pairs, plus extra_partner_materials) the interface slips: common normal velocity (no separation, no penetration), tangential velocity Coulomb-damped (friction_coef); elsewhere the fields stick (= the single-field solver, checked to 0.001 mm). The fascia filler is a partner because it lies between the prostate and its segmented neighbours almost everywhere (periprostatic fat/fascia); anchors (puboprostatic ligaments, bladder neck, urethra) still act across the interface. CALIBRATED: friction_coef so that the prostate's coronal rotation per mm of lateral needle offset matches Lagerburg et al. 2005 (0.26 deg/mm, no locking needles; magnitude only, sign convention not matched): 8 mm grid mu 0.5 -> 0.25 deg/mm; 3 mm grid mu 0.2 (profile override) -> 0.26. Without sliding: 0.14 / 0.125; frictionless: 1.4 (8 mm). The friction effect depends on the grid because the contact band is about one cell wide."
+    "friction_coef": 0.21,
+    "_note": "Two-field MPM contact (Dec 2026). Field 1 = particles of body_materials, field 0 = the rest. Where both fields meet, if most of the field-0 mass at the node is a sliding partner (structures paired with the body in sliding_pairs, plus extra_partner_materials) the interface slips: common normal velocity (no separation, no penetration), tangential velocity Coulomb-damped (friction_coef); elsewhere the fields stick (= the single-field solver, checked to 0.001 mm). The fascia filler is a partner because it lies between the prostate and its segmented neighbours almost everywhere (periprostatic fat/fascia); anchors (puboprostatic ligaments, bladder neck, urethra) still act across the interface. CALIBRATED: friction_coef so that the prostate's coronal rotation per mm of lateral needle offset matches Lagerburg et al. 2005 (0.26 deg/mm, no locking needles; magnitude only, sign convention not matched): recalibrated 30 Dec 2026 after the lateral tip release and tip_normal_reaction 0.5: 8 mm mu 0.21 -> 0.256 deg/mm, 3 mm mu 0.20 (profile) -> 0.259 (multi-level). Before that, recalibrated 23 Dec 2026 after the per-area anchors (CP19, which lowered the rotation to 0.19 / 0.29 deg/mm): 8 mm grid mu 0.23 -> 0.256 deg/mm (R10 -2.15, L10 +2.98 deg); 3 mm grid mu 0.25 (profile override) -> 0.261 uniform / 0.258 multi-level (R10 -2.16, L10 +3.07 deg uniform). Earlier (per-particle anchors): 0.5 / 0.2. Without sliding: 0.14 / 0.125; frictionless: 1.4 (8 mm). The friction effect depends on the grid because the contact band is about one cell wide."
   },
   "needle": {
     "_about": "17G flexible needle (Euler-Bernoulli beam, clamped at the template). Tip: press -> puncture (puncture_force_N) -> cut (cutting_force_N). Shaft: lateral springs + axial stick-slip friction (friction_N_per_mm). Force values CALIBRATED (default target, Dec 2026: skin E 240 kPa, skin puncture 12.5 N, 3 mm puncture release) so that the max axial force before the prostate (8 mm grid 14.4 N, 3 mm 14.7 N) and inside the prostate (11.5 / 11.6 N) match Podder et al. 2006 (17G in vivo: 13.75 +/- 3.40 N and 9.20 +/- 3.70 N), with the skin punctured after ~14-16 mm of indentation (Podder Figs. 3a/4a: peak at ~13 mm 17G, ~25 mm 18G); friction is uniform along the shaft as measured by Kataoka et al. 2002 (canine prostate). Per-structure puncture values other than skin are NOT individually calibrated. See README 'Calibration'.",
@@ -443,9 +480,9 @@
     "tip_lateral_stiffness_factor": 1.0,
     "tip_cut_tangent_factor": 0.05,
     "_tip_cut_note": "cut-direction tip (Dec 2026, ON: 0.05; 0 = off): while cutting, the tip is tied by a lateral spring (factor x contact_stiffness) to an anchor that advances along the tip's own tangent, so the tip cuts along its direction (nonholonomic tip, Webster et al. IJRR 2006) instead of moving sideways freely through uncut tissue; the opposite force goes to the tissue at the tip. A lateral tip offset gained while pressing (slide on a sloped surface) then persists as a change of needle direction. With the sliding below it gives a target-side lateral deviation of ~1.5 mm at 10 mm offset, independent of roll (0.2 gives ~3 mm); it also reduces the bevel-only deflection. Axial forces unchanged. Factor not calibrated (no direct data).",
-    "tip_normal_reaction": 1.0,
+    "tip_normal_reaction": 0.5,
     "tip_normal_max_slope": 1.0,
-    "_tip_normal_note": "normal reaction of a sloped tissue surface while pressing (Dec 2026, ON: gain 1): lateral force on the tip = gain x axial tip force x surface slope (tan of the angle between the surface normal and the needle, capped at tip_normal_max_slope), toward the side where the surface recedes; the opposite force goes to the pressed tissue. The slope comes from the segmentation at the touch point (Gaussian-smoothed label, sigma 2 mm), so it does not depend on the grid. It acts only if the tip can slide (finite tip_friction_coef). Both gain and tip_friction_coef may be a number or a dict by material with 'default'. Not calibrated.",
+    "_tip_normal_note": "normal reaction of a sloped tissue surface while pressing (Dec 2026, ON: gain 0.5; was 1 until 30 Dec, halved because the tip jumped sideways by up to 0.75 mm within 0.1 mm of travel when it touched a steep layer): lateral force on the tip = gain x axial tip force x surface slope (tan of the angle between the surface normal and the needle, capped at tip_normal_max_slope), toward the side where the surface recedes; the opposite force goes to the pressed tissue. The slope comes from the segmentation at the touch point (Gaussian-smoothed label, sigma 2 mm), so it does not depend on the grid. It acts only if the tip can slide (finite tip_friction_coef). Both gain and tip_friction_coef may be a number or a dict by material with 'default'. Not calibrated. At puncture it is released with the axial force over puncture_release_mm, like the lateral tip spring.",
     "tip_friction_coef": 0.3,
     "_tip_lateral_note": "lateral tip contact while pressing (before puncture): the tip is tied to the tissue point it touched by a lateral spring = factor x contact_stiffness (0 = off). tip_friction_coef mu: lateral force capped at mu x axial tip force, beyond which the tip slides; null = no slip. ON (1.0) since Dec 2026: with the single-puncture, release and beam-node fixes it leaves the calibration unchanged (8 mm: 14.3 / 11.5 N, skin at 14.9 mm; 3 mm: 14.3 / 11.5 N, 16.2 mm); peak lateral tip force 4-5 N. Factor and mu NOT calibrated (no lateral data): with them the tip stays within 0.2 mm of its touch point at skin puncture.",
     "puncture_force_N": {
@@ -510,14 +547,21 @@
     "opacity_3d": {
       "skin": 0.15
     },
+    "surface_opacity": 1.0,
     "markup_glyph_size_mm": 1.0,
     "view_3d": "particles",
     "clip_behind_tip": false,
+    "follow_tip_in_slices": false,
+    "show_deformation_field": false,
+    "field_spacing_mm": 3.0,
+    "field_glyph_spacing_mm": 6.0,
+    "field_refresh_ms": 500,
     "max_particles_3d": 100000,
     "tick_budget_ms": 80.0,
+    "real_time": true,
     "idle_ms": 10,
     "refresh_ms": 250,
-    "_note": "segments (name substrings) whose particles / deforming outlines start hidden. markup_glyph_size_mm: absolute size of the target and entry markers in mm (Slicer's default is relative, 3% of the view). opacity_3d: 3D opacity by segment name substring (the skin segment is a closed shell around the whole field of view and would hide everything inside). view_3d: what the 3D view shows: particles, surfaces (the deforming segment surfaces; lighter, no particle positions copied) or both; slice views always show the surfaces. clip_behind_tip: 3D view shows only the tissue ahead of a plane through the needle tip, perpendicular to the needle at the tip. max_particles_3d: at most this many particles drawn in 3D (every k-th; the simulation uses all). tick_budget_ms: solver time between display updates (steps per update sized to it), refresh_ms: screen refresh at most this often (each refresh costs Slicer 0.1-0.3 s at 3 mm; the solver keeps running in between). Tip clipping moves its plane only after 0.5 mm / 1 deg of tip motion (each move re-clips all models). idle_ms: pause after each update so Slicer and the desktop get the GPU (none made the windows flicker; 20 ms with a 30 ms budget was flicker-free but slow); only the particles the display needs are copied from the device."
+    "_note": "segments (name substrings) whose particles / deforming outlines start hidden. markup_glyph_size_mm: absolute size of the target and entry markers in mm (Slicer's default is relative, 3% of the view). opacity_3d: 3D opacity by segment name substring; surface_opacity: factor 0-1 on top of it for the 3D surfaces (module slider) (the skin segment is a closed shell around the whole field of view and would hide everything inside). view_3d: what the 3D view shows: particles, surfaces (the deforming segment surfaces; lighter, no particle positions copied) or both; slice views always show the surfaces. clip_behind_tip: 3D view shows only the tissue ahead of a plane through the needle tip, perpendicular to the needle at the tip. max_particles_3d: at most this many particles drawn in 3D (every k-th; the simulation uses all). tick_budget_ms: solver time between display updates (steps per update sized to it), refresh_ms: screen refresh at most this often (each refresh costs Slicer 0.1-0.3 s at 3 mm; the solver keeps running in between). Tip clipping moves its plane only after 0.5 mm / 1 deg of tip motion (each move re-clips all models). real_time: simulated time never runs ahead of the wall clock (the needle moves at the set speed even when the solver is faster than real time; the status line shows the simulated / wall time ratio). idle_ms: pause after each update so Slicer and the desktop get the GPU (none made the windows flicker; 20 ms with a 30 ms budget was flicker-free but slow); only the particles the display needs are copied from the device. show_deformation_field: start with the deformation field shown (module checkbox); field_spacing_mm: grid spacing of its transform (particle displacements resampled by inverse distance, zero outside the tissue); field_glyph_spacing_mm: arrow spacing in the slice views; field_refresh_ms: the field is updated at most this often while running."
   },
   "boundary": {
     "pin_mm": 6.0,
@@ -525,17 +569,27 @@
   },
   "resolution": {
     "_about": "Compute profile. default_dx_mm: grid spacing used when none is given, by device (auto device = CUDA GPU if available, else CPU; override with PNS_DEVICE / PNS_DX_MM). profiles: per grid spacing in mm; 'overrides' are deep-merged over this file when the model is built, because needle puncture and contact forces act over about one particle spacing. The base values in this file are the 8 mm calibration.",
-    "default_dx_mm": {"cpu": 8.0, "cuda": 3.0},
+    "default_dx_mm": {
+      "cpu": 8.0,
+      "cuda": 3.0
+    },
     "profiles": {
       "8": {
         "calibrated": true,
-        "note": "Base values (Dec 2026, GPU, default target, sliding on): max force before the prostate 14.7 N, in the prostate 11.5 N (Podder et al. 2006: 13.75 +/- 3.40 / 9.20 +/- 3.70); skin punctured at 14.9 mm incl. the 2 mm guide gap; prostate rotation 0.25 deg/mm (Lagerburg 0.26).",
+        "note": "Base values (30 Dec 2026, GPU, default target, sliding on, guide gap 5 mm, per-area anchors, lateral tip release, tip_normal_reaction 0.5): max force before the prostate 12.92 N, in the prostate 9.31 N (continuous force at puncture since CP32; 14.11 / 10.40 before) (Podder et al. 2006: 13.75 +/- 3.40 / 9.20 +/- 3.70); skin punctured at 15.1 mm from the guide; prostate rotation 0.256 deg/mm (Lagerburg 0.26), sliding friction 0.21.",
         "overrides": {}
       },
       "3": {
         "calibrated": true,
-        "note": "Override: sliding friction 0.2 (the contact band scales with the grid). Dec 2026, GPU, default target: max force before the prostate 14.4 N, in the prostate 11.6 N (Podder 13.75 +/- 3.40 / 9.20 +/- 3.70); skin punctured at 16.2 mm; prostate rotation 0.26 deg/mm (Lagerburg 0.26). Grid convergence (before sliding/bevel changes): 3 mm within 0.4 mm / 0.1 N of 2 mm. Cost: dt 31 us, ~4.5 min per insertion on an RTX 4090.",
-        "overrides": {"sliding_contact": {"friction_coef": 0.2}}
+        "note": "Override: sliding friction 0.20 (the contact band scales with the grid). 30 Dec 2026, GPU, default target, guide gap 5 mm, per-area anchors, skin wave-speed cap, lateral tip contact released over puncture_release_mm, tip_normal_reaction 0.5: multi-level (default at 3 mm): max force before the prostate 13.53 N, in the prostate 10.24 N (continuous force at puncture since CP32; 14.26 / 11.02 before) (Podder 13.75 +/- 3.40 / 9.20 +/- 3.70); skin punctured at 17.7 mm from the guide; prostate rotation 0.259 deg/mm (Lagerburg 0.26). Uniform 3 mm (before CP32): 14.88 / 10.91 N, skin 18.4 mm. Cost (RTX 4090, 50 mm/s): uniform ~2.4 min per insertion, multi-level ~0.5 min. Multi-level grid ON by default at 3 mm (refinement.enabled; set false or choose 'uniform' in the module for the uniform 3 mm grid).",
+        "overrides": {
+          "sliding_contact": {
+            "friction_coef": 0.2
+          },
+          "refinement": {
+            "enabled": true
+          }
+        }
       }
     }
   }

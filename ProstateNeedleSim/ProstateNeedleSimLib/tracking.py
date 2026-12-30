@@ -35,6 +35,42 @@ class SurfaceWarper:
 
 
 
+class DisplacementField:
+    """Particle displacements resampled on a regular RAS grid covering the tissue (inverse-distance weights
+    over the k nearest particles in the reference configuration, computed once). Grid nodes farther from
+    the nearest particle than that particle's spacing (outside the tissue) get zero displacement.
+    Used to show the deformation as a Slicer grid transform (reference -> deformed)."""
+
+    def __init__(self, model, spacing_mm=3.0, k=8):
+        from scipy.spatial import cKDTree
+        X = model.ras0
+        h = np.asarray(getattr(model, "h_p", np.full(len(X), model.h_mm)), np.float64)
+        self.spacing = float(spacing_mm)
+        lo = np.floor(X.min(0) / self.spacing) * self.spacing
+        hi = np.ceil(X.max(0) / self.spacing) * self.spacing
+        self.origin = lo
+        self.dims = (np.round((hi - lo) / self.spacing).astype(int) + 1)          # (ni, nj, nk) along R, A, S
+        ii = [lo[c] + self.spacing * np.arange(self.dims[c]) for c in range(3)]
+        # node order: R fastest (VTK image point order), array shape (nk, nj, ni)
+        S, A, R = np.meshgrid(ii[2], ii[1], ii[0], indexing="ij")
+        nodes = np.column_stack([R.ravel(), A.ravel(), S.ravel()])
+        k = min(k, len(X))
+        d, nn = cKDTree(X).query(nodes, k=k)
+        if k == 1:
+            d, nn = d[:, None], nn[:, None]
+        self.inside = d[:, 0] <= h[nn[:, 0]]
+        w = 1.0 / np.maximum(d, 0.25 * model.h_mm) ** 2
+        self.w = (w / w.sum(1, keepdims=True)).astype(np.float32)
+        self.idx = nn
+
+    def evaluate(self, disp_mm):
+        """disp_mm (n_particles, 3) -> displacement on the grid, shape (nk, nj, ni, 3) (S, A, R order), mm."""
+        u = np.einsum("vk,vkc->vc", self.w, np.asarray(disp_mm, np.float32)[self.idx])
+        u[~self.inside] = 0.0
+        ni, nj, nk = self.dims
+        return u.reshape(nk, nj, ni, 3)
+
+
 class TissuePoint:
     """A point embedded in the tissue (e.g. the target): it follows the k nearest particles
     of the structure it lies in (inverse-distance weights).

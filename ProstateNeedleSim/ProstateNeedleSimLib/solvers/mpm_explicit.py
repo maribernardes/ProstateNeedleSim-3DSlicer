@@ -5,6 +5,7 @@ _zero_grid, _g2p. Everything else (per-particle materials, fluid, bone contact, 
 needle coupling) is defined here.
 """
 from __future__ import annotations
+import os
 import numpy as np
 from ..anatomy import PelvisModel
 from ..needle import needle_label_params
@@ -443,6 +444,12 @@ def make_simulator_class(mpm):
             v[p] = v[p] + dv
 
     @wp.kernel
+    def scale_velocity(v: wp.array(dtype=wp.vec3), C: wp.array(dtype=wp.mat33), a: float):
+        p = wp.tid()
+        v[p] = v[p] * a
+        C[p] = C[p] * a
+
+    @wp.kernel
     def fluid_reset(F: wp.array(dtype=wp.mat33), model: wp.array(dtype=int)):
         p = wp.tid()
         if model[p] == 1:
@@ -477,6 +484,28 @@ def make_simulator_class(mpm):
             self.model = model
             self.device = device or ("cuda:0" if wp.is_cuda_available() else "cpu")
             self.dt = model.stable_dt(cfl)
+            self.dt0 = self.dt                      # time step without mass scaling
+            # mass scaling (quasi-static speed-up): every particle mass x s gives dt x sqrt(s) and is
+            # equivalent to the unscaled model with the needle sqrt(s) times faster. Auto: s = (v_ref / v)^2
+            # for a needle slower than v_ref, so the run behaves as the unscaled model at v_ref
+            ms = model.cfg.get("simulation", {}).get("mass_scaling", {})
+            self.ms_auto = bool(ms.get("enabled", False))
+            self.ms_vref = float(ms.get("reference_speed_mm_s", 50.0)) / 1000.0
+            self.ms_max = float(ms.get("max_scale", 100.0))
+            self.mass_scale = 1.0
+            # CUDA graph of the per-step MPM kernels (one launch instead of ~12); PNS_NO_GRAPH=1 disables it
+            self._use_graph = str(self.device).startswith("cuda") and os.environ.get("PNS_NO_GRAPH", "") != "1"
+            self._graph, self._graph_dt = None, None
+            # needle coupling every k MPM steps with k x dt impulses (host-side cost / k; 1 = every step):
+            # simulation.needle_every, or the most steps within simulation.needle_interval_us of unscaled time
+            # (mass scaling leaves omega x dt of the contact springs unchanged, so dt0 is the right measure)
+            scfg = model.cfg.get("simulation", {})
+            if scfg.get("needle_every") is not None:
+                self.needle_every = max(1, int(scfg["needle_every"]))
+            else:
+                iv = float(scfg.get("needle_interval_us", 0.0) or 0.0) * 1e-6
+                self.needle_every = max(1, int(np.floor(iv / self.dt0 + 1e-9)))
+            self._needle_sub = 0
             # velocity damping: simulation.damping_time_s tau (s) -> factor exp(-dt / tau) per step, the same
             # decay in time on every grid; null = the legacy fixed factor per step (grid-dependent)
             tau = model.cfg.get("simulation", {}).get("damping_time_s")
@@ -498,8 +527,13 @@ def make_simulator_class(mpm):
                 self.m_p = A(model.mass, float); self.vol_p = A(model.vol, float)
                 self.mu_p = A(model.mu, float); self.lam_p = A(model.lam, float)
                 self.model_id = A(model.model_id, int); self.fixed = A(model.fixed, int)
-                self.grid_v = wp.zeros(self.ng ** 3, dtype=wp.vec3)
-                self.grid_m = wp.zeros(self.ng ** 3, dtype=float)
+                # multi-level grid (model.hier): one node array for all level lattices (ghost nodes included)
+                self.ml = getattr(model, "hier", None) is not None
+                self.n_nodes = model.hier.n_nodes if self.ml else self.ng ** 3
+                self.grid_v = wp.zeros(self.n_nodes, dtype=wp.vec3)
+                self.grid_m = wp.zeros(self.n_nodes, dtype=float)
+                if self.ml:
+                    self._init_ml(model, A)
                 self.sdf = A(model.sdf, float) if model.sdf is not None else None
                 self._init_sliding(model, A)
                 self.sdf_grad = A(model.sdf_grad, wp.vec3) if model.sdf is not None else None
@@ -567,41 +601,188 @@ def make_simulator_class(mpm):
                 self.captured = wp.zeros(n, dtype=int); self.offset = wp.zeros(n, dtype=wp.vec3); self.s0 = wp.zeros(n, dtype=float)
                 self.Kn = wp.zeros(nmax, dtype=float); self.Bn = wp.zeros(nmax, dtype=wp.vec3)
                 self.Wn = wp.zeros(nmax, dtype=wp.vec3)
+                # host mirrors for the per-step needle read-backs (pinned on CUDA: async copies, one sync)
+                pin = str(self.device).startswith("cuda")
+                H = lambda a: wp.zeros(a.shape, dtype=a.dtype, device="cpu", pinned=pin)
+                self._h_counts, self._h_msum = H(self.tip_counts), H(self.tip_msum)
+                self._h_cacc, self._h_cmacc = H(self.c_acc), H(self.c_macc)
+                self._h_Kn, self._h_Bn, self._h_Wn = H(self.Kn), H(self.Bn), H(self.Wn)
             self.nmax = nmax
             self.kax_f = float(ncfg.get("axial_stiffness_factor", 1.0))
             self.needle_force = np.zeros(2)
-            model.log(f"[pelvis] simulator on {self.device}: dt={self.dt * 1e6:.1f} us "
+            model.log(f"[pelvis] simulator on {self.device}: dt={self.dt * 1e6:.1f} us, needle every {self.needle_every} "
                       f"(c_max={model.c_max:.1f} m/s, CFL={cfl})")
 
+        def set_mass_scale(self, s):
+            """Particle masses = model masses x s, dt = dt0 x sqrt(s). Velocities (and C) are divided by
+            sqrt(s_new / s_old), so the state is the same point of the equivalent unscaled trajectory."""
+            s = max(float(s), 1.0)
+            if abs(s - self.mass_scale) < 1e-9 * s:
+                return
+            r = s / self.mass_scale
+            with wp.ScopedDevice(self.device):
+                wp.copy(self.m_p, wp.array((self.model.mass * np.float32(s)).astype(np.float32), dtype=float))
+                wp.launch(scale_velocity, dim=self.model.n, inputs=[self.v, self.C, float(1.0 / np.sqrt(r))])
+            if getattr(self, "_release", None) is not None:
+                Fp, z0, Mr = self._release; self._release = (Fp, z0, Mr * r)
+            self.mass_scale = s
+            self.dt = self.dt0 * float(np.sqrt(s))
+            if self.needle is not None and self.needle.vmax > 0.0:
+                self._free_after = int(np.ceil((self.model.h_mm / 1000.0) / (self.needle.vmax * self.dt * self.needle_every)))
+
+        def auto_mass_scale(self):
+            """Mass scale for the current needle speed (1 if off, the needle is faster than v_ref, or none)."""
+            if not self.ms_auto or self.needle is None or self.needle.vmax <= 0.0:
+                return 1.0
+            return float(np.clip((self.ms_vref / self.needle.vmax) ** 2, 1.0, self.ms_max))
+
+        def _init_ml(self, model, A):
+            from . import multilevel as _ml
+            h = model.hier
+            self.mlk = _ml.make_solver_kernels(wp)
+            inv, off, lo, dim = h.level_params()
+            self.ml_inv = A(inv, float); self.ml_off = A(off, int)
+            self.ml_lo = A(lo.astype(np.int32), wp.vec3i); self.ml_dim = A(dim.astype(np.int32), wp.vec3i)
+            self.ml_plev = A(model.plev.astype(np.int32), int)
+            self.ml_real = A(h.real, int); self.ml_edge = A(h.edge, int); self.ml_finer = A(h.finer, int)
+            # p2g reads real[g] != 1 as "accumulate the APIC moment": 1 = real, 0 = ghost, 2 = alias ghost (no moment)
+            self.ml_real_p2g = A(np.where(h.real == 1, 1, np.where(h.need_moment == 1, 0, 2)).astype(np.int32), int)
+            self.ml_node_x = A(h.node_x, wp.vec3)
+            self.ml_cs = A(h.cons_src, int); self.ml_cd = A(h.cons_dst, int); self.ml_cw = A(h.cons_w, float)
+            self.ml_nc = len(h.cons_src)
+            # APIC moment correction in the restriction (exact affine transfer across levels; costs ~2/3 of P2G)
+            self.ml_moment = 1 if (model.cfg.get("refinement", {}) or {}).get("moment_correction", True) else 0
+            self.grid_A = wp.zeros(self.n_nodes, dtype=wp.mat33)
+            self.ml_diag = wp.zeros(2, dtype=int)
+            self._ml_dummy_i = wp.zeros(1, dtype=int)
+            if model.sdf is not None:
+                self.ml_sdf = A(model.node_sdf, float); self.ml_sdf_grad = A(model.node_sdf_grad, wp.vec3)
+                self.ml_band = A((h.dx0 * 2.0 ** h.node_level).astype(np.float32), float)
+
+        def ml_diagnostics(self):
+            """(stencil nodes outside the level boxes, stencil nodes inside a finer region), summed over steps."""
+            return tuple(int(v) for v in self.ml_diag.numpy()) if self.ml else (0, 0)
+
+        def _mpm_grid_ml(self, dt, n, g):
+            K, N = self.mlk, self.n_nodes
+            sl = 1 if self.sliding else 0
+            wp.launch(K["zero_ml"], dim=N, inputs=[self.grid_v, self.grid_m, self.grid_A])
+            if sl:
+                wp.launch(K["zero_ml"], dim=N, inputs=[self.grid_v1, self.grid_m1, self.grid_A1])
+                wp.launch(K["zero_aux"], dim=N, inputs=[self.grid_g1, self.grid_mp])
+                f, pa, v1, m1, A1, g1, mp = (self.field, self.partner, self.grid_v1, self.grid_m1, self.grid_A1,
+                                             self.grid_g1, self.grid_mp)
+            else:
+                f, pa = self._ml_dummy_i, self._ml_dummy_i
+                v1, m1, A1, g1, mp = self.grid_v, self.grid_m, self.grid_A, self.grid_v, self.grid_m
+            wp.launch(K["p2g_ml"], dim=n, inputs=[self.x, self.v, self.F, self.C, self.m_p, self.vol_p, self.mu_p,
+                                                  self.lam_p, self.model_id, f, pa, sl, self.ml_plev, self.ml_inv,
+                                                  self.ml_off, self.ml_lo, self.ml_dim, self.ml_real_p2g, self.ml_finer,
+                                                  self.grid_v, self.grid_m, self.grid_A, v1, m1, A1, g1, mp,
+                                                  self.ml_diag, dt, self.ml_moment])
+            if self.ml_nc:
+                wp.launch(K["restrict_ml"], dim=self.ml_nc,
+                          inputs=[self.ml_cs, self.ml_cd, self.ml_cw, self.ml_node_x, sl, self.grid_v, self.grid_m,
+                                  self.grid_A, v1, m1, A1, g1, mp])
+            if sl:
+                wp.launch(K["update"], dim=N, inputs=[self.grid_m1, self.grid_v1, self.ml_real, self.ml_edge, dt, g,
+                                                      float(self.damping)])
+            wp.launch(K["update"], dim=N, inputs=[self.grid_m, self.grid_v, self.ml_real, self.ml_edge, dt, g,
+                                                  float(self.damping)])
+            if sl:
+                wp.launch(field_contact, dim=N,
+                          inputs=[self.grid_v, self.grid_m, self.grid_v1, self.grid_m1, self.grid_g1,
+                                  self.grid_mp, self.partner_frac, self.slide_mu])
+
+        def _mpm_g2p_ml(self, dt, n):
+            K, N = self.mlk, self.n_nodes
+            sl = 1 if self.sliding else 0
+            fields = [self.grid_v] + ([self.grid_v1] if sl else [])
+            for gvf in fields:
+                if self.sdf is not None:
+                    wp.launch(K["sdf_slip_ml"], dim=N, inputs=[gvf, self.ml_real, self.ml_sdf, self.ml_sdf_grad,
+                                                              self.ml_band])
+                if self.ml_nc:
+                    wp.launch(K["zero_ghost_v"], dim=N, inputs=[self.ml_real, gvf])
+                    wp.launch(K["prolong"], dim=self.ml_nc, inputs=[self.ml_cs, self.ml_cd, self.ml_cw, gvf])
+            wp.launch(K["g2p_ml"], dim=n, inputs=[self.x, self.v, self.F, self.C, self.fixed,
+                                                  self.field if sl else self._ml_dummy_i, sl, self.ml_plev,
+                                                  self.ml_inv, self.ml_off, self.ml_lo, self.ml_dim,
+                                                  self.grid_v, self.grid_v1 if sl else self.grid_v, dt])
+            wp.launch(fluid_reset, dim=n, inputs=[self.F, self.model_id])
+            if self.sdf is not None:
+                wp.launch(particle_sdf_project, dim=n,
+                          inputs=[self.x, self.v, self.fixed, self.sdf, self.sdf_grad, self.ng, float(self.inv_dx)])
+
+        def _mpm_grid(self, ng, dt, inv_dx, n, g):
+            """P2G and grid update (graph-capturable: no host reads)."""
+            if self.ml:
+                return self._mpm_grid_ml(dt, n, g)
+            wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_v, self.grid_m])
+            if self.sliding:
+                wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_v1, self.grid_m1])
+                wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_g1, self.grid_mp])
+                wp.launch(p2g_fields, dim=n, inputs=[self.x, self.v, self.F, self.C, self.m_p, self.vol_p,
+                                                     self.mu_p, self.lam_p, self.model_id,
+                                                     self.field, self.partner,
+                                                     self.grid_v, self.grid_m, self.grid_v1, self.grid_m1,
+                                                     self.grid_g1, self.grid_mp, ng, inv_dx, dt])
+                wp.launch(grid_update, dim=ng ** 3, inputs=[self.grid_v1, self.grid_m1, ng, dt, g,
+                                                            float(self.damping), 2])
+            else:
+                wp.launch(p2g_mat, dim=n, inputs=[self.x, self.v, self.F, self.C, self.m_p, self.vol_p,
+                                                  self.mu_p, self.lam_p, self.model_id,
+                                                  self.grid_v, self.grid_m, ng, inv_dx, dt])
+            wp.launch(grid_update, dim=ng ** 3, inputs=[self.grid_v, self.grid_m, ng, dt, g,
+                                                        float(self.damping), 2])
+            if self.sliding:
+                wp.launch(field_contact, dim=ng ** 3,
+                          inputs=[self.grid_v, self.grid_m, self.grid_v1, self.grid_m1, self.grid_g1,
+                                  self.grid_mp, self.partner_frac, self.slide_mu])
+
+        def _mpm_g2p(self, ng, dt, inv_dx, n):
+            """Grid boundary conditions, G2P and particle projection (graph-capturable)."""
+            if self.ml:
+                return self._mpm_g2p_ml(dt, n)
+            if self.sdf is not None:
+                wp.launch(grid_sdf_slip, dim=ng ** 3,
+                          inputs=[self.grid_v, self.sdf, self.sdf_grad, float(self.dx)])
+                if self.sliding:
+                    wp.launch(grid_sdf_slip, dim=ng ** 3,
+                              inputs=[self.grid_v1, self.sdf, self.sdf_grad, float(self.dx)])
+            if self.sliding:
+                wp.launch(g2p_fields, dim=n, inputs=[self.x, self.v, self.F, self.C, self.fixed, self.field,
+                                                     self.grid_v, self.grid_v1, ng, inv_dx, dt])
+            else:
+                wp.launch(mpm._g2p, dim=n, inputs=[self.x, self.v, self.F, self.C, self.fixed,
+                                                   self.grid_v, ng, inv_dx, dt])
+            wp.launch(fluid_reset, dim=n, inputs=[self.F, self.model_id])
+            if self.sdf is not None:
+                wp.launch(particle_sdf_project, dim=n,
+                          inputs=[self.x, self.v, self.fixed, self.sdf, self.sdf_grad, ng, inv_dx])
+
         def step(self, n_steps=1):
+            if self.ms_auto:
+                self.set_mass_scale(self.auto_mass_scale())
             ng, dt, inv_dx = self.ng, float(self.dt), float(self.inv_dx)
             n = self.model.n
             g = wp.vec3(0.0, 0.0, 0.0)
             imp_total = np.zeros(3)
             with wp.ScopedDevice(self.device):
+                use_graph = self._use_graph and self.probe is None
+                if use_graph and self._graph_dt != dt:
+                    with wp.ScopedCapture() as cap:
+                        self._mpm_grid(ng, dt, inv_dx, n, g)
+                        self._mpm_g2p(ng, dt, inv_dx, n)
+                    self._graph, self._graph_dt = cap.graph, dt
                 for _ in range(n_steps):
-                    wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_v, self.grid_m])
-                    if self.sliding:
-                        wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_v1, self.grid_m1])
-                        wp.launch(mpm._zero_grid, dim=ng ** 3, inputs=[self.grid_g1, self.grid_mp])
-                        wp.launch(p2g_fields, dim=n, inputs=[self.x, self.v, self.F, self.C, self.m_p, self.vol_p,
-                                                             self.mu_p, self.lam_p, self.model_id,
-                                                             self.field, self.partner,
-                                                             self.grid_v, self.grid_m, self.grid_v1, self.grid_m1,
-                                                             self.grid_g1, self.grid_mp, ng, inv_dx, dt])
-                        wp.launch(grid_update, dim=ng ** 3, inputs=[self.grid_v1, self.grid_m1, ng, dt, g,
-                                                                    float(self.damping), 2])
+                    if use_graph:
+                        wp.capture_launch(self._graph)
                     else:
-                        wp.launch(p2g_mat, dim=n, inputs=[self.x, self.v, self.F, self.C, self.m_p, self.vol_p,
-                                                          self.mu_p, self.lam_p, self.model_id,
-                                                          self.grid_v, self.grid_m, ng, inv_dx, dt])
-                    wp.launch(grid_update, dim=ng ** 3, inputs=[self.grid_v, self.grid_m, ng, dt, g,
-                                                                float(self.damping), 2])
-                    if self.sliding:
-                        wp.launch(field_contact, dim=ng ** 3,
-                                  inputs=[self.grid_v, self.grid_m, self.grid_v1, self.grid_m1, self.grid_g1,
-                                          self.grid_mp, self.partner_frac, self.slide_mu])
+                        self._mpm_grid(ng, dt, inv_dx, n, g)
                     if self.probe is not None:
+                        if self.ml:
+                            raise NotImplementedError("probe (sphere_bc) is not available on the multi-level grid")
                         pr = self.probe
                         c = self.model.ras_to_sim(pr["center_ras"])
                         vel = np.asarray(pr["vel_ras_mps"], np.float32)
@@ -611,26 +792,15 @@ def make_simulator_class(mpm):
                                                                   wp.vec3(*vel), dt, self.impulse])
                         imp_total += self.impulse.numpy()[0]
                         pr["center_ras"] = np.asarray(pr["center_ras"], float) + vel * dt * 1000.0
-
-                    if self.sdf is not None:
-                        wp.launch(grid_sdf_slip, dim=ng ** 3,
-                                  inputs=[self.grid_v, self.sdf, self.sdf_grad, float(self.dx)])
-                        if self.sliding:
-                            wp.launch(grid_sdf_slip, dim=ng ** 3,
-                                      inputs=[self.grid_v1, self.sdf, self.sdf_grad, float(self.dx)])
-                    if self.sliding:
-                        wp.launch(g2p_fields, dim=n, inputs=[self.x, self.v, self.F, self.C, self.fixed, self.field,
-                                                             self.grid_v, self.grid_v1, ng, inv_dx, dt])
-                    else:
-                        wp.launch(mpm._g2p, dim=n, inputs=[self.x, self.v, self.F, self.C, self.fixed,
-                                                           self.grid_v, ng, inv_dx, dt])
-                    wp.launch(fluid_reset, dim=n, inputs=[self.F, self.model_id])
-                    if self.sdf is not None:
-                        wp.launch(particle_sdf_project, dim=n,
-                                  inputs=[self.x, self.v, self.fixed, self.sdf, self.sdf_grad, ng, inv_dx])
+                    if not use_graph:
+                        self._mpm_g2p(ng, dt, inv_dx, n)
                     if self.needle is not None:
-                        self._needle_tip(n, dt)
-                        self._needle_shaft(n, dt)
+                        self._needle_sub += 1
+                        if self._needle_sub >= self.needle_every:
+                            self._needle_sub = 0
+                            dtn = dt * self.needle_every
+                            self._needle_tip(n, dtn)
+                            self._needle_shaft(n, dtn)
                     if self.na:
                         wp.launch(anchor_forces, dim=self.na,
                                   inputs=[self.x, self.v, self.fixed, self.m_p, self.a_p, self.a_j,
@@ -672,9 +842,11 @@ def make_simulator_class(mpm):
             self.partner = A(partner[model.label].astype(np.int32), int)
             self.partner_frac = float(sc.get("partner_fraction", 0.5))
             self.slide_mu = float(sc.get("friction_coef", 0.0))
-            n3 = self.ng ** 3
+            n3 = self.n_nodes
             self.grid_v1 = wp.zeros(n3, dtype=wp.vec3); self.grid_m1 = wp.zeros(n3, dtype=float)
             self.grid_g1 = wp.zeros(n3, dtype=wp.vec3); self.grid_mp = wp.zeros(n3, dtype=float)
+            if self.ml:
+                self.grid_A1 = wp.zeros(n3, dtype=wp.mat33)
             self.slide_report = dict(body=[L["name"] for L, b in zip(model.labels, body) if b],
                                      partners=[L["name"] for L, q in zip(model.labels, partner) if q],
                                      particles_body=int(body[model.label].sum()), friction=self.slide_mu)
@@ -687,6 +859,8 @@ def make_simulator_class(mpm):
             self.captured.zero_(); self.offset.zero_(); self.s0.zero_(); self.Wn.zero_()
             self._F_tip_axial = 0.0
             self._release = None      # (puncture force N, depth mm at puncture) while the force is released
+            self._rel_lat = None      # lateral tip contact of the punctured tissue, released with the axial force
+            self._tip_lat_rel = None  # its tip spring (k, target) for the beam solve, alongside _tip_lat
             self._open = set()        # labels punctured and not yet left (tissue of that label still at the tip)
             self._tip_lat = None      # (k N/m, target lateral tip position (e1, e2) m) while pressing
             self._a0 = None           # tip position relative to the pressed tissue's centroid at touch (m)
@@ -697,15 +871,23 @@ def make_simulator_class(mpm):
             self.tip_lat_force = np.zeros(3)   # lateral tissue force on the needle tip (N, RAS)
             self._slope = None        # surface slope vector (lateral, tan) of the pressed structure at touch
             self.tip_norm_force = np.zeros(3)  # normal-reaction lateral force on the needle tip (N, RAS)
+            self._press_fn = np.zeros(3)       # its part from the structure being pressed
             self.slope_log = []       # (depth mm, label, slope vector) at each touch
             self.tip_mode, self.tip_label = "free", -1
             self._z_cut_mm = 0.0      # deepest tip depth reached while not pressing (end of the cut track)
             self._tip_imp_acc = 0.0
             self._no_contact = 0
             # steps the needle needs to travel one particle spacing at full speed
-            self._free_after = int(np.ceil((self.model.h_mm / 1000.0) / (needle.vmax * self.dt)))
+            self._free_after = int(np.ceil((self.model.h_mm / 1000.0) / (needle.vmax * self.dt * self.needle_every)))
             self.mode_log = []
             self.events = []          # (time, depth_mm, label name, force N): punctures
+
+        def _fetch(self, *pairs):
+            """Copy device arrays to their host mirrors with one synchronisation; numpy views."""
+            for h, d in pairs:
+                wp.copy(h, d)
+            wp.synchronize_device(self.device)
+            return [h.numpy() for h, _ in pairs]
 
         def _needle_tip(self, n, dt):
             """Advance the needle one step; tip contact (press -> puncture -> cut)."""
@@ -719,7 +901,8 @@ def make_simulator_class(mpm):
             self.tip_counts.zero_(); self.tip_msum.zero_()
             wp.launch(tip_region, dim=n, inputs=[self.x, self.m_p, self.fixed, self.label_d, wp.vec3(*tip_sim),
                                                  wp.vec3(*d), r, back, front, self.tip_flag, self.tip_counts, self.tip_msum])
-            c = self.tip_counts.numpy()
+            c, msum = self._fetch((self._h_counts, self.tip_counts), (self._h_msum, self.tip_msum))
+            self._M_tip = float(msum[0])                           # mass in the tip region (this step)
             lab = int(np.argmax(c)) if c.max() > 0 else -1
             # a punctured structure stays open until none of it is left in the tip region: re-entering it
             # (labels alternate inside a thick or mixed layer) continues the cut instead of a new press
@@ -736,17 +919,22 @@ def make_simulator_class(mpm):
                     wp.copy(self.contact, self.tip_flag)
                     self._g0 = None
             self.mode_log.append((self.time, self.tip_mode, self.tip_label))
+            self._tip_lat_rel = None
+            if self.tip_mode != "press":
+                self._press_fn = np.zeros(3)
+            self.tip_norm_force = self._press_fn.copy()             # + the released tissue's part, added below
             if self.tip_mode != "press":
                 self._z_cut_mm = max(self._z_cut_mm, nd.depth)
             F = 0.0
             if self.tip_mode == "press":
                 self.c_acc.zero_(); self.c_macc.zero_()
                 wp.launch(masked_centroid, dim=n, inputs=[self.x, self.m_p, self.contact, self.c_acc, self.c_macc])
-                M = float(self.c_macc.numpy()[0])
+                cacc, cm = self._fetch((self._h_cacc, self.c_acc), (self._h_cmacc, self.c_macc))
+                M = float(cm[0])
                 if M <= 0.0:
                     self.tip_mode = "free"
                 else:
-                    cen = self.c_acc.numpy()[0] / M
+                    cen = cacc[0] / M
                     gap = float(np.dot(cen - tip_sim, d))           # tissue centre ahead of the tip (m)
                     if self._g0 is None:
                         self._g0 = gap
@@ -761,7 +949,7 @@ def make_simulator_class(mpm):
                     self._press_lateral(nd, tip_sim, cen, F, M, n, dt)
                     if self._slope is not None and F > 0.0:
                         fn = self._gain * F * self._slope                # tissue force on the needle tip (N)
-                        self.tip_norm_force = fn
+                        self._press_fn = fn; self.tip_norm_force = fn.copy()
                         wp.launch(masked_push, dim=n, inputs=[self.v, self.contact,
                                                               wp.vec3(*(-fn * dt / M).astype(np.float32))])
                     if F > self.thresh_np[self.tip_label]:
@@ -770,10 +958,16 @@ def make_simulator_class(mpm):
                         self.tip_mode = "cut"
                         if self.release_mm > 0.0 and F > self._release_left(nd):   # keep loading the punctured tissue
                             wp.copy(self.rel_mask, self.contact)
-                            self._release = (F, nd.depth, M)
+                            # the cutting force starts at once (next step), so only the excess over it is
+                            # released: the total stays continuous at puncture (adding the cutting force on top
+                            # kicked the tissue forward by up to 0.9 mm, then it recoiled)
+                            self._release = (max(F - float(self.cut_lab[self.tip_label]), 0.0), nd.depth, M)
+                            # the lateral tip contact (tip spring, sloped-surface reaction) is released with it:
+                            # dropping it in one step made the needle spring back 1-2 mm at each puncture
+                            self._rel_lat = (self._a0, self.mu_tip, self._gain, self._slope)
                         self.contact.zero_()
             elif self.tip_mode == "cut" and vna > 0.0 and lab >= 0:
-                M = float(self.tip_msum.numpy()[0])
+                M = self._M_tip
                 if M > 0.0:
                     F = float(self.cut_lab[lab])
                     wp.launch(masked_push, dim=n, inputs=[self.v, self.tip_flag, wp.vec3(*(d * (F * dt / M)))])
@@ -783,34 +977,41 @@ def make_simulator_class(mpm):
                     else:
                         self.tip_mode, self.tip_label = "press", lab
                         wp.copy(self.contact, self.tip_flag); self._g0 = None
+            if self.tip_mode != "press":
+                self._tip_lat = None; self._a0 = None; self.tip_lat_force = np.zeros(3)
+                self._slope = None; self.tip_norm_force = np.zeros(3)
             if self._release is not None:
                 # gradual puncture: the force on the punctured tissue falls linearly to 0 over release_mm of
                 # needle travel (crack growth) instead of vanishing in one step
                 Fp, z0, Mr = self._release
                 frac = (nd.depth - z0) / self.release_mm
                 if frac >= 1.0 or vna < 0.0:
-                    self._release = None
+                    self._release = None; self._rel_lat = None
                 else:
-                    Fr = Fp * (1.0 - max(frac, 0.0))
+                    keep = 1.0 - max(frac, 0.0)
+                    Fr = Fp * keep
                     wp.launch(masked_push, dim=n, inputs=[self.v, self.rel_mask, wp.vec3(*(d * (Fr * dt / Mr)))])
                     F += Fr
-            if self.tip_mode != "press":
-                self._tip_lat = None; self._a0 = None; self.tip_lat_force = np.zeros(3)
-                self._slope = None; self.tip_norm_force = np.zeros(3)
+                    if self._rel_lat is not None:            # also while pressing the next structure
+                        self._release_lateral(nd, tip_sim, keep, Fr, Mr, n, dt)
             self._cut_constraint(nd, n, dt)
             self._tip_imp_acc += F * dt
             self._F_tip_axial = F
             # bevel: lateral force on the needle tip; the opposite force goes to the tissue there
             if F > 0.0 and nd.bevel_ratio > 0.0:
                 bdir, _ = nd.bevel_dir()
-                M = float(self.tip_msum.numpy()[0])
+                M = self._M_tip
                 if M > 0.0:
                     wp.launch(masked_push, dim=n, inputs=[self.v, self.tip_flag,
                                                           wp.vec3(*(-bdir * nd.bevel_ratio * F * dt / M).astype(np.float32))])
 
         def _cut_constraint(self, nd, n, dt):
             """Cut-direction tip constraint (see k_tip_cut): anchor advanced along the tip tangent."""
-            if self.k_tip_cut <= 0.0 or self.tip_mode != "cut" or nd.w.shape[0] < 2:
+            # also while pressing the next structure: switching it off there made the tip lose its lateral
+            # support in one step (the needle straightened by up to 0.7 mm at each new press)
+            # (it is not started by a press: the first contact, at the skin, is unchanged)
+            if (self.k_tip_cut <= 0.0 or self.tip_mode == "free" or nd.w.shape[0] < 2
+                    or (self.tip_mode == "press" and self._cut_w is None)):
                 self._cut_w = None; self._tip_cut = None; self.tip_cut_force = np.zeros(3)
                 return
             w_tip = nd.w[-1].astype(float)
@@ -824,7 +1025,7 @@ def make_simulator_class(mpm):
             rel = (w_tip - self._cut_w)
             f_tissue = self.k_tip_cut * (rel[0] * e1 + rel[1] * e2)     # needle pushes the tissue toward the tip
             self.tip_cut_force = -f_tissue
-            M = float(self.tip_msum.numpy()[0])
+            M = self._M_tip
             if M > 0.0 and np.any(f_tissue != 0.0):
                 wp.launch(masked_push, dim=n, inputs=[self.v, self.tip_flag,
                                                       wp.vec3(*(f_tissue * dt / M).astype(np.float32))])
@@ -852,35 +1053,64 @@ def make_simulator_class(mpm):
             Fp, z0, _ = self._release
             return Fp * max(0.0, 1.0 - (nd.depth - z0) / self.release_mm)
 
-        def _press_lateral(self, nd, tip_sim, cen, F, M, n, dt):
+        def _release_lateral(self, nd, tip_sim, keep, Fr, Mr, n, dt):
+            """Lateral tip contact with the tissue just punctured, scaled by keep (1 -> 0 over
+            puncture_release_mm): the tip spring (stiffness x keep, friction cap mu x released axial force) and
+            the sloped-surface reaction (x released axial force)."""
+            a0, mu, gain, slope = self._rel_lat
+            if a0 is not None and self.k_tip_lat > 0.0:
+                self.c_acc.zero_(); self.c_macc.zero_()
+                wp.launch(masked_centroid, dim=n, inputs=[self.x, self.m_p, self.rel_mask, self.c_acc, self.c_macc])
+                cacc, cm = self._fetch((self._h_cacc, self.c_acc), (self._h_cmacc, self.c_macc))
+                if float(cm[0]) > 0.0:
+                    cen = cacc[0] / float(cm[0])
+                    a0 = self._press_lateral(nd, tip_sim, cen, Fr, Mr, n, dt, mask=self.rel_mask, a0=a0, mu=mu,
+                                             k_scale=keep)
+            if slope is not None and gain > 0.0 and Fr > 0.0:
+                fn = gain * Fr * slope
+                self.tip_norm_force = self.tip_norm_force + fn
+                wp.launch(masked_push, dim=n, inputs=[self.v, self.rel_mask,
+                                                      wp.vec3(*(-fn * dt / Mr).astype(np.float32))])
+            self._rel_lat = (a0, mu, gain, slope)
+
+        def _press_lateral(self, nd, tip_sim, cen, F, M, n, dt, mask=None, a0=None, mu=None, k_scale=1.0):
             """Lateral tip-tissue contact while pressing. The tip stays tied to the tissue point it
             touched (anchor = pressed tissue centroid + offset at touch): a lateral spring between the
             needle tip and the anchor. On the needle it enters the next beam solve implicitly (spring
             on the tip node); the opposite force, from the current deflection, pushes the tissue.
             With tip_friction_coef mu the spring force is capped at mu x axial force (the anchor
             slides along the tissue)."""
-            if self.k_tip_lat <= 0.0 or self._a0 is None:
-                self._tip_lat = None
-                return
+            pressing = mask is None
+            if pressing:
+                mask, a0, mu = self.contact, self._a0, self.mu_tip
+            k = self.k_tip_lat * k_scale
+            if k <= 0.0 or a0 is None:
+                if pressing:
+                    self._tip_lat = None
+                return a0
             dax = nd.dir
             e1, e2 = nd.basis()
             ref = self.model.ras_to_sim(nd.ref_tip())
-            anchor = cen + self._a0
+            anchor = cen + a0
             rel = tip_sim - anchor
             rel = rel - np.dot(rel, dax) * dax                      # lateral tip offset from the anchor (m)
-            f = self.k_tip_lat * float(np.linalg.norm(rel))
-            if self.mu_tip is not None and f > self.mu_tip * F:      # slip: move the anchor toward the tip
-                keep = (self.mu_tip * F / f) if f > 0.0 else 0.0
+            f = k * float(np.linalg.norm(rel))
+            if mu is not None and f > mu * F:                        # slip: move the anchor toward the tip
+                keep = (mu * F / f) if f > 0.0 else 0.0
                 shift = rel * (1.0 - keep)
-                self._a0 = self._a0 + shift
+                a0 = a0 + shift
                 anchor = anchor + shift; rel = rel - shift
             a_rel = anchor - ref
-            self._tip_lat = (self.k_tip_lat, np.array([np.dot(a_rel, e1), np.dot(a_rel, e2)]))
-            f_tissue = self.k_tip_lat * rel                          # needle pushes the tissue toward the tip
-            self.tip_lat_force = -f_tissue
+            spring = (k, np.array([np.dot(a_rel, e1), np.dot(a_rel, e2)]))
+            f_tissue = k * rel                                       # needle pushes the tissue toward the tip
+            if pressing:
+                self._a0 = a0; self._tip_lat = spring; self.tip_lat_force = -f_tissue
+            else:
+                self._tip_lat_rel = spring
             if M > 0.0 and np.any(f_tissue != 0.0):
-                wp.launch(masked_push, dim=n, inputs=[self.v, self.contact,
+                wp.launch(masked_push, dim=n, inputs=[self.v, mask,
                                                       wp.vec3(*(f_tissue * dt / M).astype(np.float32))])
+            return a0
 
         def _needle_shaft(self, n, dt):
             nd = self.needle
@@ -898,24 +1128,27 @@ def make_simulator_class(mpm):
             if nn < 2:
                 return
             e1, e2 = nd.basis()
-            K = self.Kn.numpy()[:nn].astype(float)
-            B = self.Bn.numpy()[:nn].astype(float)
+            Kh, Bh = self._fetch((self._h_Kn, self.Kn), (self._h_Bn, self.Bn))
+            K = Kh[:nn].astype(float)
+            B = Bh[:nn].astype(float)
             b2 = np.column_stack([B @ e1, B @ e2])
             _, bv = nd.bevel_dir()
             f_tip = bv * nd.bevel_ratio * self._F_tip_axial
             if np.any(self.tip_norm_force != 0.0):                   # normal reaction of a sloped surface
                 f_tip = f_tip + np.array([np.dot(self.tip_norm_force, e1), np.dot(self.tip_norm_force, e2)])
-            if self._tip_lat is not None:                            # lateral tip contact (implicit)
-                kt, wt = self._tip_lat
-                K[-1] += kt; b2[-1] += kt * wt
+            for sp in (self._tip_lat, self._tip_lat_rel):           # lateral tip contact (implicit)
+                if sp is not None:
+                    kt, wt = sp
+                    K[-1] += kt; b2[-1] += kt * wt
             if self._tip_cut is not None:                            # cut-direction tip constraint (implicit)
                 kc, wc = self._tip_cut
                 K[-1] += kc; b2[-1] += kc * wc
             w, th = nd.beam.solve(z, K, b2, f_tip)
             nd.z, nd.w, nd.theta = z, w, th
-            Wworld = np.zeros((self.nmax, 3), np.float32)
+            Wworld = self._h_Wn.numpy()                              # previous copy done (synced above)
+            Wworld[:] = 0.0
             Wworld[:nn] = w[:, :1] * e1 + w[:, 1:2] * e2
-            wp.copy(self.Wn, wp.array(Wworld, dtype=wp.vec3, device=self.device))
+            wp.copy(self.Wn, self._h_Wn)
             wp.launch(shaft_apply, dim=n,
                       inputs=[self.x, self.v, self.m_p, self.label_d, self.captured, self.offset,
                               wp.vec3(*T), wp.vec3(*d), depth_m, ds, nn, self.Wn, self.klab, dt])

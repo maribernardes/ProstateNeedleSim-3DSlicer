@@ -12,7 +12,7 @@ from vtk.util import numpy_support
 
 from .anatomy import PelvisModel
 from .needle import Needle, needle_config, plan_guide
-from .tracking import SurfaceWarper, TissuePoint
+from .tracking import SurfaceWarper, TissuePoint, DisplacementField
 from .solvers import create_solver
 from .config import load_config
 
@@ -33,7 +33,7 @@ class SimulationScene:
 
     def __init__(self, seg_node, config_path, slicertissue_path, dx_mm=None, solver="mpm_explicit",
                  needle_model="flexible", roll_deg=None, speed_mm_s=None, target_ras=None,
-                 guide_gap_mm=None, entry_point_ras=None,
+                 guide_gap_mm=None, entry_point_ras=None, multilevel=None,
                  steps_per_tick=None, tick_ms=10, particle_point_size=4, view_3d=None,
                  status_callback=None, log=print):
         import warp as wp
@@ -49,7 +49,10 @@ class SimulationScene:
             log("WARNING: the segmentation is under a transform; the simulation uses its untransformed coordinates")
         tmp = os.path.join(tempfile.gettempdir(), "ProstateNeedleSim_segmentation.seg.nrrd")
         write_segmentation(seg_node, tmp)
-        self.model = PelvisModel(tmp, cfg, dx_mm=dx, log=log)
+        if multilevel is not None:          # multi-level grid on/off (None: the config's refinement.enabled)
+            cfg.setdefault("refinement", {})["enabled"] = bool(multilevel)
+        # the multi-level grid is refined around the planned path to this target (and entry point)
+        self.model = PelvisModel(tmp, cfg, dx_mm=dx, log=log, target_ras=target_ras, entry_point_ras=entry_point_ras)
         self.sim = create_solver(solver, self.model, slicertissue_path, device=self.device)
         self.solver_key, self.needle_model = solver, needle_model
         self.ncfg = needle_config(self.model.cfg.get("needle", {}), needle_model,
@@ -80,6 +83,10 @@ class SimulationScene:
         self._last_refresh = 0.0
         self._n_tick = steps_per_tick or 10
         self.display_ms = 0.0
+        # real-time pacing: simulated time never runs ahead of the wall clock (a solver faster than real
+        # time would move the needle faster than the set speed); a slower solver simply runs flat out
+        self.real_time = bool(dcfg.get("real_time", True))
+        self._rt_last, self._rt_budget, self.rt_ratio = None, 0.0, 0.0
         # 3D view: "particles", "surfaces" or "both" (slice views always show the warped surfaces)
         if view_3d:
             self.view_3d, self.view_3d_source = view_3d, "module"
@@ -88,9 +95,14 @@ class SimulationScene:
         if self.view_3d not in self.VIEW_3D_MODES:
             raise ValueError(f"display.view_3d must be one of {self.VIEW_3D_MODES}, not '{self.view_3d}'")
         self.surfaces_in_3d = self.view_3d in ("surfaces", "both")
+        self.surface_opacity = float(dcfg.get("surface_opacity", 1.0))
         self._make_nodes()
         self.set_view_3d(self.view_3d, source=self.view_3d_source)
         self.set_clip_behind_tip(bool(dcfg.get("clip_behind_tip", False)))
+        self.set_follow_tip(bool(dcfg.get("follow_tip_in_slices", False)))
+        self.show_field = False
+        if dcfg.get("show_deformation_field", False):
+            self.set_show_field(True)
         # single-shot timer re-armed after each tick: at least tick_ms of idle time between ticks, so
         # Slicer and the desktop compositor get the GPU and event loop (a repeating timer fired
         # back-to-back when a tick took longer than tick_ms, which made the windows flicker)
@@ -243,8 +255,9 @@ class SimulationScene:
             node3.SetName("MPM " + s["name"] + " (3D)")
             d3 = node3.GetDisplayNode()
             d3.SetColor(*col); d3.SetScalarVisibility(False); d3.SetVisibility2D(False)
-            d3.SetVisibility3D(self.surfaces_in_3d); d3.SetOpacity(self._opacity_3d(s["name"]))
-            item = dict(warper=warper, points=pts_vtk, view=view, disp=dv, disp_vtk=da,
+            op0 = self._opacity_3d(s["name"])
+            d3.SetVisibility3D(self.surfaces_in_3d); d3.SetOpacity(op0 * getattr(self, "surface_opacity", 1.0))
+            item = dict(opacity0=op0, warper=warper, points=pts_vtk, view=view, disp=dv, disp_vtk=da,
                         poly=surf, node=node, node3d=node3, poly3d=surf3, cells=tris3, cell_kind="polys",
                         conn=conn, npc=3)
             self._set_cells(item, None)
@@ -295,6 +308,29 @@ class SimulationScene:
         self.clip_behind_tip = bool(on)
         self._update_tip_plane()
         self._apply_clip()
+
+    def set_surface_opacity(self, f):
+        """3D surfaces: opacity factor 0-1, times each segment's display.opacity_3d (the skin stays relatively
+        lighter). Slice views are not affected."""
+        self.surface_opacity = min(max(float(f), 0.0), 1.0)
+        for sf in self.surfaces:
+            sf["node3d"].GetDisplayNode().SetOpacity(sf["opacity0"] * self.surface_opacity)
+
+    def set_follow_tip(self, on=True):
+        """Slice views: move every slice plane along its normal so that it passes through the needle tip
+        (orientation, field of view and in-plane position are kept), at each display update."""
+        self.follow_tip = bool(on)
+        self._last_jump = None
+        if self.follow_tip and getattr(self, "needle", None) is not None:
+            self._jump_slices_to_tip()
+
+    def _jump_slices_to_tip(self):
+        tip = np.asarray(self.needle.tip, float)
+        if self._last_jump is not None and np.max(np.abs(tip - self._last_jump)) < 0.05:
+            return                                              # the tip has not moved: no re-render
+        self._last_jump = tip.copy()
+        for sn in slicer.util.getNodesByClass("vtkMRMLSliceNode"):
+            sn.JumpSliceByOffsetting(float(tip[0]), float(tip[1]), float(tip[2]))
 
     def _update_tip_plane(self):
         if getattr(self, "needle", None) is not None:
@@ -393,11 +429,25 @@ class SimulationScene:
     def _replan(self):
         """Recompute the guide position and direction for the current target (needle withdrawn)."""
         self.entry = self._entry_for(self.target)
+        self._check_refinement()
         self.entry_node.SetNthControlPointPosition(0, *self.entry)
         nd = self.needle
         nd.T = self.entry.copy(); nd.template_cmd = self.entry.copy()
         nd.dir = self.dir0.copy(); nd.dir_cmd = self.dir0.copy()
         self.depth_cmd = min(self.depth_cmd, 0.0)
+
+    def _check_refinement(self):
+        """Multi-level grid: warn if the planned path leaves the finest level (built for another path)."""
+        m = self.model
+        if getattr(m, "hier", None) is None:
+            return True
+        lv = m.path_levels(self.entry, self.target)
+        if lv.max() > 0:
+            self.log(f"WARNING: {100.0 * (lv > 0).mean():.0f} % of the planned path is outside the finest grid level "
+                     f"(the multi-level grid was refined around the path planned at Build): rebuild for accurate "
+                     f"needle forces and deflection")
+            return False
+        return True
 
     def set_guide_gap(self, mm):
         """Needle guide distance before the skin along the needle (0 = touching the perineum)."""
@@ -439,7 +489,9 @@ class SimulationScene:
 
     # ---------- run control ----------
     def start(self):
-        self._running = True; self.timer.start()
+        self._running = True
+        self._rt_last, self._rt_budget = time.time(), 0.0
+        self.timer.start()
 
     def stop(self):
         self._running = False; self.timer.stop()
@@ -457,6 +509,8 @@ class SimulationScene:
         if self.target_tracker.p0 is not None:
             self._follow_target(self.model.ras0)
         self._update_display()
+        if getattr(self, "show_field", False):
+            self._update_field(force=True)
         self._report(0.0)
 
     def punctures(self):
@@ -468,6 +522,63 @@ class SimulationScene:
         if len(log) == 0:
             return None
         return np.column_stack([log[:, 0] * 1000.0, log[:, 1], log[:, 3], log[:, 4], log[:, 2], log[:, 5]])
+
+    def set_show_field(self, on=True):
+        """Deformation field on/off: a grid transform node ('MPM deformation field', reference -> deformed,
+        particle displacements resampled on a regular grid) shown with Slicer's transform display (arrows
+        coloured by magnitude in the slice views), updated while the simulation runs (at most every
+        display.field_refresh_ms). Off hides it and stops the updates; the node is kept, so nodes placed
+        under it stay deformed. Other modes (grid, contours, 3D) are in the Transforms module."""
+        self.show_field = bool(on)
+        node = getattr(self, "_field_node", None)
+        if self.show_field:
+            self._update_field(force=True)
+        elif node is not None and slicer.mrmlScene.GetNodeByID(node.GetID()) is not None:
+            node.GetDisplayNode().SetVisibility(False)
+
+    def show_deformation_field(self, spacing_mm=None):
+        """One snapshot of the current deformation (see set_show_field); returns the transform node."""
+        return self._update_field(force=True, spacing_mm=spacing_mm)
+
+    def _update_field(self, force=False, spacing_mm=None):
+        dcfg = self.model.cfg.get("display", {})
+        now = time.time()
+        if not force and now - getattr(self, "_field_t", 0.0) < float(dcfg.get("field_refresh_ms", 500)) / 1000.0:
+            return getattr(self, "_field_node", None)
+        self._field_t = now
+        sp = float(spacing_mm or dcfg.get("field_spacing_mm", 3.0))
+        f = getattr(self, "_field", None)
+        node = getattr(self, "_field_node", None)
+        new_grid = f is None or f.spacing != sp
+        if new_grid:
+            f = self._field = DisplacementField(self.model, sp)
+        u = f.evaluate(self.sim.displacement_mm())
+        if node is None or slicer.mrmlScene.GetNodeByID(node.GetID()) is None:
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLGridTransformNode", "MPM deformation field")
+            node.CreateDefaultDisplayNodes()
+            dn = node.GetDisplayNode()
+            dn.SetVisibility2D(True); dn.SetVisibility3D(False)
+            dn.SetVisualizationMode(dn.VIS_MODE_GLYPH)
+            dn.SetGlyphSpacingMm(float(dcfg.get("field_glyph_spacing_mm", 2.0 * sp)))
+            self._field_node = node
+            new_grid = True
+        if new_grid:
+            img = vtk.vtkImageData()
+            img.SetOrigin(*f.origin); img.SetSpacing(sp, sp, sp); img.SetDimensions(*[int(v) for v in f.dims])
+            arr = numpy_support.numpy_to_vtk(u.reshape(-1, 3).astype(np.float64), deep=1)
+            arr.SetNumberOfComponents(3); arr.SetName("displacement")
+            img.GetPointData().SetScalars(arr)
+            gt = slicer.vtkOrientedGridTransform()
+            gt.SetDisplacementGridData(img); gt.SetInterpolationModeToCubic()
+            self._field_gt, self._field_arr = gt, numpy_support.vtk_to_numpy(arr)
+        else:                                                   # same grid: write the values in place
+            gt = self._field_gt
+            self._field_arr[:] = u.reshape(-1, 3)
+            img = gt.GetDisplacementGrid()
+            img.GetPointData().GetScalars().Modified(); img.Modified(); gt.Modified()
+        node.SetAndObserveTransformToParent(gt)
+        node.GetDisplayNode().SetVisibility(True)
+        return node
 
     def plot_forces(self):
         arr = self.force_table()
@@ -482,6 +593,7 @@ class SimulationScene:
 
     def cleanup(self):
         self.stop()
+        self._remove_status_line()
         sdisp = self.seg_node.GetDisplayNode()
         if sdisp is not None:
             for sid in self._hidden:
@@ -494,10 +606,27 @@ class SimulationScene:
         self.needle.tip_cmd = self.needle.T + self.depth_cmd * self.needle.dir
         n = self._n_tick
         t0 = time.time()
-        self.sim.step(n)                    # ends with a device sync (needle force read-back)
-        ms = (time.time() - t0) * 1e3 / n
-        if self.steps_per_tick is None:
-            self._n_tick = int(np.clip(round(self.tick_budget_ms / max(ms, 1e-3)), 1, 5000))
+        wall = t0 - self._rt_last if self._rt_last is not None else 0.0
+        self._rt_last = t0
+        if self.real_time and self._running:
+            # steps allowed = wall time since the last tick (plus unspent remainder), at most one tick's
+            # worth, so a solver that falls behind does not catch up in bursts
+            dt = float(self.sim.dt)
+            self._rt_budget = min(self._rt_budget + wall, n * dt)
+            n = min(n, int(self._rt_budget / dt))
+            self._rt_budget -= n * dt
+        ms = getattr(self, "_last_ms", 0.0)
+        if n > 0:
+            sim_t = self.sim.time
+            self.sim.step(n)                # ends with a device sync (needle force read-back)
+            ms = (time.time() - t0) * 1e3 / n
+            self._last_ms = ms
+            if wall > 0.0:                  # simulated / wall time over this tick (1 = real time)
+                self.rt_ratio = 0.8 * self.rt_ratio + 0.2 * (self.sim.time - sim_t) / wall
+            if self.steps_per_tick is None and n == self._n_tick:
+                self._n_tick = int(np.clip(round(self.tick_budget_ms / max(ms, 1e-3)), 1, 5000))
+        elif wall > 0.0:
+            self.rt_ratio = 0.8 * self.rt_ratio
         # screen refresh at most every refresh_ms (wall clock): each refresh costs Slicer ~0.1-0.3 s
         # (model updates, slice cutting, render), so the solver runs several ticks in between
         now = time.time()
@@ -531,7 +660,8 @@ class SimulationScene:
                     entry_ras=[float(v) for v in self.entry], guide_gap_mm=self.guide_gap_mm,
                     direction=[float(v) for v in self.dir0],
                     ms_per_step=ms_per_step, steps_per_tick=getattr(self, '_n_tick', 0),
-                    display_ms=getattr(self, 'display_ms', 0.0), running=self.is_running())
+                    display_ms=getattr(self, 'display_ms', 0.0), running=self.is_running(),
+                    real_time=self.real_time, real_time_ratio=float(self.rt_ratio))
 
     def _report(self, ms_per_step):
         s = self.status(ms_per_step)
@@ -539,10 +669,48 @@ class SimulationScene:
                 f"tip: {s['tip_mode']} {s['tip_structure']} | tip {s['tip_force_N']:4.2f} N  friction {s['friction_N']:5.2f} N | "
                 f"deflection {s['deflection_mm']:4.2f} mm | to target {s['to_target_mm']:5.1f} mm "
                 f"(lateral {s['lateral_error_mm']:4.2f}; target moved {s['target_moved_mm']:4.2f}) | "
-                f"roll {s['roll_deg']:.0f} | {s['speed_mm_s']:.0f} mm/s | {s['ms_per_step']:4.1f} ms/step x {self._n_tick} | display {self.display_ms:.0f} ms")
-        slicer.util.showStatusMessage(line)
+                f"roll {s['roll_deg']:.0f} | {s['speed_mm_s']:.0f} mm/s | {s['ms_per_step']:4.1f} ms/step x {self._n_tick} | {s['real_time_ratio']:.2f}x real time"
+                f"{' (paced)' if self.real_time else ''} | display {self.display_ms:.0f} ms")
+        self._show_status_line(line)
         if self.status_callback is not None:
             self.status_callback(s)
+
+    def _show_status_line(self, line):
+        """The status line in Slicer's bottom status bar, centred under the view area (the layout of 3D and
+        slice views, right of the module panel). showStatusMessage would put it on the left."""
+        mw = slicer.util.mainWindow()
+        if mw is None:
+            slicer.util.showStatusMessage(line)
+            return
+        sb = mw.statusBar()
+        lbl = getattr(self, "_status_label", None)
+        if lbl is None:
+            lbl = qt.QLabel()
+            lbl.setAlignment(qt.Qt.AlignHCenter | qt.Qt.AlignVCenter)
+            sb.addWidget(lbl, 1)                                # stretches over the free part of the bar
+            sb.clearMessage()                                   # an earlier line on the left (older versions)
+            self._status_label = lbl
+        lbl.text = line
+        # margins so that the label's centre is the view area's centre (recomputed: the panel can be resized)
+        try:
+            vp = slicer.app.layoutManager().viewport()
+            vx = vp.mapTo(mw, qt.QPoint(0, 0)).x()
+            lx = lbl.mapTo(mw, qt.QPoint(0, 0)).x()
+            gap = 24                                            # keep clear of the corner buttons
+            c = vx + vp.width / 2.0                             # view area centre (window x)
+            half = max(0.0, min(c - lx, (lx + lbl.width - gap) - c))   # widest box centred on c inside the label
+            lbl.setContentsMargins(int(round(c - half - lx)), 0, int(round(lx + lbl.width - (c + half))), 0)
+        except Exception:
+            lbl.setContentsMargins(0, 0, 24, 0)
+
+    def _remove_status_line(self):
+        lbl = getattr(self, "_status_label", None)
+        if lbl is not None:
+            mw = slicer.util.mainWindow()
+            if mw is not None:
+                mw.statusBar().removeWidget(lbl)
+            lbl.hide(); lbl.deleteLater()
+            self._status_label = None
 
     def _set_watch(self):
         """Set the solver's display buffers: positions of the shown particles (plus the target's
@@ -587,6 +755,10 @@ class SimulationScene:
             sf["disp"][:] = np.sqrt((d * d).sum(1))
             sf["points"].Modified(); sf["disp_vtk"].Modified(); sf["poly"].Modified()
         self._set_needle_polyline(self.needle.centerline())
+        if getattr(self, "follow_tip", False):
+            self._jump_slices_to_tip()
+        if getattr(self, "show_field", False):
+            self._update_field()
         if self.clip_behind_tip:
             self._update_tip_plane()
             self._apply_clip()

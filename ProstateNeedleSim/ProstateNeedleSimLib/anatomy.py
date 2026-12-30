@@ -32,7 +32,8 @@ def wave_speed(mat):
 class PelvisModel:
     """Particles, materials, bone SDF and anchors built from a segmentation."""
 
-    def __init__(self, seg_path, config_path, dx_mm=5.0, ppc=2, pad_cells=3, log=print):
+    def __init__(self, seg_path, config_path, dx_mm=5.0, ppc=2, pad_cells=3, log=print, target_ras=None,
+                 entry_point_ras=None):
         from scipy import ndimage as ndi
         self.ndi, self.log = ndi, log
         t0 = time.time()
@@ -49,8 +50,17 @@ class PelvisModel:
         self.dx_mm, self.ppc, self.h_mm = float(dx_mm), int(ppc), float(dx_mm) / ppc
         self._classify()
         self._build_labels()
-        self._build_particles(pad_cells)
+        # multi-level grid (config "refinement"): fine around the planned needle path and the structures listed
+        rcfg = self.cfg.get("refinement", {}) or {}
+        self.hier = None
+        self.plev = None
+        if rcfg.get("enabled", False) and int(rcfg.get("levels", 1)) > 1:
+            self._build_particles_ml(pad_cells, rcfg, target_ras, entry_point_ras)
+        else:
+            self._build_particles(pad_cells)
         self._build_bone_sdf()
+        if self.hier is not None:
+            self._finalize_ml(rcfg)
         self._build_anchors()
         self._build_boundary_pins()
         log(f"[pelvis] model built in {time.time() - t0:.1f} s: {self.n} particles, "
@@ -112,11 +122,11 @@ class PelvisModel:
     def ijk_to_ras(self, ijk):
         return ijk @ self.ijk2ras[:3, :3].T + self.ijk2ras[:3, 3]
 
-    def _build_particles(self, pad_cells):
+    def _uniform_lattice(self, h):
+        """Particle lattice of spacing h (mm) over the labelled tissue: RAS positions and label indices."""
         idx = np.argwhere(self.label_vol > 0)
         corners = self.ijk_to_ras(np.array([idx.min(0), idx.max(0)], float))
         lo, hi = corners.min(0) - 1.0, corners.max(0) + 1.0
-        h = self.h_mm
         g = [np.arange(a + h / 2, b, h) for a, b in zip(lo, hi)]
         pts = np.stack(np.meshgrid(*g, indexing="ij"), -1).reshape(-1, 3)
         ijk = np.rint(self.ras_to_ijk(pts)).astype(int)
@@ -126,36 +136,166 @@ class PelvisModel:
         keep = lbl > 0
         if self.rigid.any():      # drop lattice points that fall inside bone after interpolation
             keep &= ~self.rigid[ijk[:, 0], ijk[:, 1], ijk[:, 2]]
-        self.ras0 = pts[keep]                 # initial particle positions, RAS mm
-        self.label = lbl[keep].astype(np.int32) - 1
+        return pts[keep], lbl[keep].astype(np.int32) - 1
+
+    def _build_particles(self, pad_cells):
+        h = self.h_mm
+        self.ras0, self.label = self._uniform_lattice(h)      # initial particle positions (RAS mm), labels
         self.n = len(self.ras0)
+        self.h_p = np.full(self.n, h, np.float32)        # particle spacing (mm) of each particle
+        dx = self.dx_mm
+        ext = self.ras0.max(0) - self.ras0.min(0)
+        self.n_grid = int(np.ceil(ext.max() / dx)) + 2 * pad_cells + 1
+        self.origin_ras = self.ras0.min(0) - pad_cells * dx
+        self._particle_materials()
+
+    def _particle_materials(self):
         # per-particle material
         mats = self.cfg["materials"]
         self.mu = np.zeros(self.n, np.float32); self.lam = np.zeros(self.n, np.float32)
         self.rho = np.zeros(self.n, np.float32); self.model_id = np.zeros(self.n, np.int32)
         cmax = 0.0
+        # selective mass scaling: a material whose wave speed exceeds simulation.max_wave_speed_m_s gets
+        # the density that brings it down to the cap (a larger stable time step; the stiffness is unchanged,
+        # so the quasi-static response is nearly the same). null = off
+        ccap = self.cfg.get("simulation", {}).get("max_wave_speed_m_s")
+        self.density_scaled = {}
         for li, L in enumerate(self.labels):
             sel = self.label == li
             if not sel.any():
                 continue
             mat = mats[L["material"]]
             mu, lam = lame(mat)
-            self.mu[sel], self.lam[sel], self.rho[sel] = mu, lam, float(mat["rho"])
+            rho, c = float(mat["rho"]), wave_speed(mat)
+            if ccap and c > float(ccap):
+                rho = rho * (c / float(ccap)) ** 2; c = float(ccap)
+                self.density_scaled[L["material"]] = rho / float(mat["rho"])
+            self.mu[sel], self.lam[sel], self.rho[sel] = mu, lam, rho
             self.model_id[sel] = 1 if mat["model"] == "fluid" else 0
-            cmax = max(cmax, wave_speed(mat))
+            cmax = max(cmax, c)
             L["count"] = int(sel.sum())
         self.c_max = cmax
-        # simulation frame: cubic grid, pad cells on each side
-        dx = self.dx_mm
-        ext = self.ras0.max(0) - self.ras0.min(0)
-        self.n_grid = int(np.ceil(ext.max() / dx)) + 2 * pad_cells + 1
-        self.origin_ras = self.ras0.min(0) - pad_cells * dx
+        for m, f in self.density_scaled.items():
+            self.log(f"[pelvis] {m}: density x {f:.2f} (wave speed capped at {float(ccap):.1f} m/s)")
+        # simulation frame: cubic grid (origin_ras, n_grid set by the seeding)
         self.x0 = ((self.ras0 - self.origin_ras) / 1000.0).astype(np.float32)
-        vol = (h / 1000.0) ** 3
-        self.vol = np.full(self.n, vol, np.float32)
-        self.mass = (self.rho * vol).astype(np.float32)
+        self.vol = ((self.h_p.astype(np.float64) / 1000.0) ** 3).astype(np.float32)
+        self.mass = (self.rho * self.vol).astype(np.float32)
         counts = ", ".join(f"{L['name']}: {L.get('count', 0)}" for L in self.labels if L.get("count"))
         self.log(f"[pelvis] particles per label: {counts}")
+
+    # --- multi-level grid ------------------------------------------------------
+    def refinement_paths(self, target_ras=None, entry_point_ras=None):
+        """Planned needle path(s) used for the refinement: (start, end) RAS mm segments from below the skin
+        entry to beyond the target. Default target and direction from the needle config."""
+        ncfg = self.cfg.get("needle", {})
+        ecfg = ncfg.get("entry", {})
+        if target_ras is None:
+            dt = ncfg.get("default_target", {"segment": "prostate", "offset_mm": [0, 0, 0]})
+            m = np.zeros(self.shape, bool)
+            for sg in self.find(dt.get("segment", "prostate")):
+                m |= self.seg_mask(sg)
+            if not m.any():
+                return []
+            target_ras = self.ijk_to_ras(np.argwhere(m).mean(0)) + np.asarray(dt.get("offset_mm", [0, 0, 0]), float)
+        t = np.asarray(target_ras, float)
+        d = np.asarray(ecfg.get("direction", [0, 0, 1]), float)
+        if entry_point_ras is not None and np.linalg.norm(t - np.asarray(entry_point_ras, float)) >= 1.0:
+            d = t - np.asarray(entry_point_ras, float)
+        d = d / np.linalg.norm(d)
+        e = self.find_skin_entry(t, d, skin=ecfg.get("skin_segment", "skin"), gap_mm=0.0)
+        if e is None:
+            e = t - 80.0 * d
+        rc = self.cfg.get("refinement", {})
+        beyond = float(rc.get("beyond_target_mm", 20.0))
+        self._path_dir = d
+        return [(e - 10.0 * d, t + beyond * d)]
+
+    def _build_particles_ml(self, pad_cells, rcfg, target_ras, entry_point_ras):
+        from .solvers.multilevel import Hierarchy, desired_levels
+        assert self.ppc == 2, "the multi-level grid seeds 2 particles per cell and direction"
+        nlev = int(rcfg.get("levels", 3)); dx = self.dx_mm; blk = 2 ** (nlev - 1)
+        idx = np.argwhere(self.label_vol > 0)
+        corners = self.ijk_to_ras(np.array([idx.min(0), idx.max(0)], float))
+        lo, hi = corners.min(0) - 1.0, corners.max(0) + 1.0
+        # padding: pad_cells cells of the coarsest level on each side (coarse stencils stay inside the domain)
+        n0 = int(np.ceil(((hi - lo).max() / dx + 2 * pad_cells * blk) / blk)) * blk
+        self.origin_ras = lo - pad_cells * blk * dx
+        self.n_grid = n0 + 1                                   # finest lattice (bone SDF, edges)
+        # desired level of each finest cell
+        self.refine_paths = self.refinement_paths(target_ras, entry_point_ras)
+        segs = [((a - self.origin_ras) / 1000.0, (b - self.origin_ras) / 1000.0) for a, b in self.refine_paths]
+        radii = [float(r) / 1000.0 for r in rcfg.get("path_radius_mm", [])]
+        cc = (np.indices((n0, n0, n0)).reshape(3, -1).T + 0.5) * dx + self.origin_ras
+        cijk = np.rint(self.ras_to_ijk(cc)).astype(int)
+        cok = np.all((cijk >= 0) & (cijk < self.shape), axis=1)
+        structs = []
+        for name, margins in (rcfg.get("structures", {}) or {}).items():
+            m = np.zeros(self.shape, bool)
+            for sg in self.find(name):
+                m |= self.seg_mask(sg)
+            if not m.any():
+                continue
+            mc = np.zeros(len(cc), bool)
+            mc[cok] = m[cijk[cok, 0], cijk[cok, 1], cijk[cok, 2]]
+            structs.append((mc.reshape(n0, n0, n0), [float(r) / 1000.0 for r in margins]))
+        del cc
+        want = desired_levels(n0, dx / 1000.0, nlev, segs, radii, structs)
+        # optional extra refinement around the skin entry (the perineum deforms widely before the skin puncture)
+        er = [float(r) / 1000.0 for r in rcfg.get("entry_radius_mm", []) or []]
+        if er and self.refine_paths:
+            e = (self.refine_paths[0][0] + 10.0 * self._path_dir - self.origin_ras) / 1000.0
+            want = np.minimum(want, desired_levels(n0, dx / 1000.0, nlev, [(e, e)], er))
+        self.hier = Hierarchy(want, dx / 1000.0, nlev)
+
+        def inside(X):
+            ras = X.astype(np.float64) * 1000.0 + self.origin_ras
+            ijk = np.rint(self.ras_to_ijk(ras)).astype(int)
+            ok = np.all((ijk >= 0) & (ijk < self.shape), axis=1)
+            keep = np.zeros(len(X), bool)
+            ii = ijk[ok]
+            keep[ok] = (self.label_vol[ii[:, 0], ii[:, 1], ii[:, 2]] > 0) & ~self.rigid[ii[:, 0], ii[:, 1], ii[:, 2]]
+            return keep
+        X, LV, H = self.hier.seed(inside, margin=float(rcfg.get("particle_margin_mm", 3.0)) / 1000.0)
+        self.ras0 = X.astype(np.float64) * 1000.0 + self.origin_ras
+        ijk = np.rint(self.ras_to_ijk(self.ras0)).astype(int)
+        self.label = self.label_vol[ijk[:, 0], ijk[:, 1], ijk[:, 2]].astype(np.int32) - 1
+        self.n = len(self.ras0)
+        self.plev = LV.astype(np.int32)
+        self.h_p = (H * 1000.0).astype(np.float32)
+        self._particle_materials()
+        self.log(f"[pelvis] multi-level grid: {nlev} levels {[dx * 2 ** L for L in range(nlev)]} mm; particles "
+                 f"per level {[int((self.plev == L).sum()) for L in range(nlev)]}; finest cells per level "
+                 f"{[int((self.hier.act == L).sum()) for L in range(nlev)]}")
+
+    def path_levels(self, a_ras, b_ras, step_mm=1.0):
+        """Grid level of the finest cells along the segment a-b (RAS mm); zeros for a uniform grid."""
+        a, b = np.asarray(a_ras, float), np.asarray(b_ras, float)
+        n = max(2, int(np.ceil(np.linalg.norm(b - a) / step_mm)) + 1)
+        P = a + np.linspace(0.0, 1.0, n)[:, None] * (b - a)
+        if self.hier is None:
+            return np.zeros(n, int)
+        c = np.clip(np.floor((P - self.origin_ras) / self.dx_mm).astype(int), 0, self.hier.n0 - 1)
+        return self.hier.act[c[:, 0], c[:, 1], c[:, 2]].astype(int)
+
+    def level_summary(self):
+        """Short text: particles per grid level (multi-level) or the uniform spacing."""
+        if self.hier is None:
+            return f"uniform {self.dx_mm:g} mm grid"
+        sp = " / ".join(f"{self.dx_mm * 2 ** L:g}" for L in range(self.hier.nlev))
+        cnt = " / ".join(f"{int((self.plev == L).sum()):,}" for L in range(self.hier.nlev))
+        return f"multi-level grid {sp} mm ({cnt} particles)"
+
+    def _finalize_ml(self, rcfg):
+        h = self.hier
+        h.finalize(self.x0, self.plev, motion=float(rcfg.get("particle_margin_mm", 3.0)) / 1000.0)
+        P = np.rint(h.node_x / h.dx0).astype(int)
+        if self.sdf is not None:
+            ng = self.n_grid
+            fl = (P[:, 0] * ng + P[:, 1]) * ng + P[:, 2]
+            self.node_sdf = self.sdf[fl].copy(); self.node_sdf_grad = self.sdf_grad[fl].copy()
+        self.log(f"[pelvis] multi-level grid: {h.n_nodes} lattice nodes ({int(h.real.sum())} real), "
+                 f"{len(h.cons_src)} constraint weights")
 
     def sim_to_ras(self, x):
         return np.asarray(x, np.float64) * 1000.0 + self.origin_ras
@@ -229,8 +369,9 @@ class PelvisModel:
         inside |= ndi.map_coordinates(sdf, node_idx.T, order=1, mode="nearest") < 0
         if inside.any():          # particles on the interpolated bone surface: drop them
             keep = ~inside
-            for a in ("ras0", "label", "mu", "lam", "rho", "model_id", "x0", "vol", "mass"):
-                setattr(self, a, getattr(self, a)[keep])
+            for a in ("ras0", "label", "mu", "lam", "rho", "model_id", "x0", "vol", "mass", "h_p", "plev"):
+                if getattr(self, a, None) is not None:
+                    setattr(self, a, getattr(self, a)[keep])
             self.n = len(self.ras0)
         self.log(f"[pelvis] bone SDF on grid: {(self.sdf < 0).sum()} nodes inside bone; "
                  f"dropped {inside.sum()} particles inside the bone surface")
@@ -258,48 +399,94 @@ class PelvisModel:
         d = self.ndi.distance_transform_edt(~sub, sampling=self.spacing).astype(np.float32)
         return self.ndi.map_coordinates(d, (ijk - lo).T, order=1, mode="nearest")
 
-    def _build_anchors(self):
+    def _label_idx(self, pattern, label):
+        names = [i for i, L in enumerate(self.labels) if pattern.lower() in L["seg"]["name"].lower()]
+        return np.flatnonzero(np.isin(label, names))
+
+    def _anchor_springs(self, ras0, label, h_p):
+        """Springs of the attachment table for particles (ras0, label, spacing h_p). Returns
+        (P, T, J, K, L0, AI, report, totals): particle, target point (RAS), partner particle or -1, k (N/m),
+        rest length (mm), attachment index; report rows and total stiffness (N/mm) per attachment."""
         from scipy.spatial import cKDTree
         cfg = self.cfg
         dflt = cfg.get("anchor_defaults", {})
-        P, T, J, K, L0 = [], [], [], [], []     # particle, target point (RAS), partner particle or -1, k, rest length
-        self.anchor_report = []
+        P, T, J, K, L0, AI = [], [], [], [], [], []
+        report, totals = [], []
         for a in cfg.get("attachments", []):
-            src = self._label_particles(a["structure"])
+            src = self._label_idx(a["structure"], label)
             tgt_segs = self.find(a["to"])
             r = float(a.get("radius_mm", dflt.get("radius_mm", 3.0)))
-            k = float(a.get("stiffness_per_particle", dflt.get("stiffness_per_particle", 50.0)))
+            # stiffness per unit attachment area (kPa of traction per mm of displacement), so that an
+            # attachment's total stiffness does not depend on the particle spacing h. The band is at
+            # least one spacing thick (rigid target: max(r, h) from its surface; soft target: a target
+            # particle within max(r, 1.5 h), source band ~ that radius - h/2 thick), and each spring gets
+            # k = k_area * V_p / band thickness. Legacy configs: stiffness_per_particle (N/m per spring).
+            k_area = a.get("stiffness_kPa_per_mm", dflt.get("stiffness_kPa_per_mm"))
+            k_pp = a.get("stiffness_per_particle", None if k_area is not None else dflt.get("stiffness_per_particle", 50.0))
+            h, vol_mm3 = self.h_mm, self.h_mm ** 3
             if len(src) == 0 or not tgt_segs:
-                self.anchor_report.append((a["structure"], a["to"], 0, "missing structure or target"))
+                report.append((a["structure"], a["to"], 0, "missing structure or target"))
+                totals.append(0.0)
                 continue
             sel = src
             if "near" in a:
                 near_segs = self.find(a["near"]["segment"])
-                dn = self._dist_to_segments(near_segs, self.ras0[sel])
+                dn = self._dist_to_segments(near_segs, ras0[sel])
                 sel = sel[dn <= float(a["near"]["radius_mm"])]
             rigid_target = all(s["role"] == "rigid" for s in tgt_segs)
+            hs = h_p[sel].astype(np.float64)                 # particle spacing (multi-level: per particle)
             if rigid_target:
-                d = self._dist_to_segments(tgt_segs, self.ras0[sel])
-                hit = sel[d <= r]
-                P += list(hit); T += list(self.ras0[hit]); J += [-1] * len(hit); K += [k] * len(hit); L0 += [0.0] * len(hit)
+                d = self._dist_to_segments(tgt_segs, ras0[sel])
+                r_eff = np.full(len(sel), r) if k_pp is not None else np.maximum(r, hs)
+                kk = np.full(len(sel), float(k_pp)) if k_pp is not None else float(k_area) * hs ** 3 / r_eff
+                ok = d <= r_eff
+                hit = sel[ok]
+                P += list(hit); T += list(ras0[hit]); J += [-1] * len(hit); K += list(kk[ok]); L0 += [0.0] * len(hit); AI += [len(totals)] * len(hit)
             else:
-                tgt = self._label_particles(a["to"])
+                tgt = self._label_idx(a["to"], label)
                 tgt = np.setdiff1d(tgt, sel)
                 if len(tgt) == 0:
-                    self.anchor_report.append((a["structure"], a["to"], 0, "target has no particles")); continue
-                tree = cKDTree(self.ras0[tgt])
-                dist, nn = tree.query(self.ras0[sel], distance_upper_bound=r)
-                ok = np.isfinite(dist)
+                    report.append((a["structure"], a["to"], 0, "target has no particles"))
+                    totals.append(0.0); continue
+                tree = cKDTree(ras0[tgt])
+                r_eff = np.full(len(sel), r) if k_pp is not None else np.maximum(r, 1.5 * hs)
+                kk = np.full(len(sel), float(k_pp)) if k_pp is not None else float(k_area) * hs ** 3 / (r_eff - 0.5 * hs)
+                dist, nn = tree.query(ras0[sel], distance_upper_bound=float(r_eff.max()))
+                ok = np.isfinite(dist) & (dist <= r_eff)
                 hit = sel[ok]
-                P += list(hit); T += list(self.ras0[hit]); J += list(tgt[nn[ok]]); K += [k] * len(hit); L0 += list(dist[ok])
-            self.anchor_report.append((a["structure"], a["to"], len(hit), "rigid" if rigid_target else "soft"))
+                P += list(hit); T += list(ras0[hit]); J += list(tgt[nn[ok]]); K += list(kk[ok]); L0 += list(dist[ok]); AI += [len(totals)] * len(hit)
+            report.append((a["structure"], a["to"], len(hit), "rigid" if rigid_target else "soft"))
+            totals.append(float(kk[ok].sum()) / 1000.0)
+        return P, T, J, K, L0, AI, report, totals
+
+    def _build_anchors(self):
+        P, T, J, K, L0, AI, self.anchor_report, self.anchor_total_N_per_mm = \
+            self._anchor_springs(self.ras0, self.label, self.h_p)
+        rc = self.cfg.get("refinement", {}) or {}
+        if self.hier is not None and rc.get("anchor_normalize", True) and len(K):
+            # multi-level: coarse particles sample the attachment bands coarsely (geometry-dependent bias of
+            # +-25 % per attachment); scale each attachment to the total stiffness the uniform model at the
+            # finest spacing would have (computed on that particle lattice: positions and labels only)
+            ras_u, lab_u = self._uniform_lattice(self.h_mm)
+            if self.sdf is not None:            # as in the uniform build: drop points inside the grid bone SDF
+                ng = self.n_grid
+                ni = (ras_u - self.origin_ras) / self.dx_mm
+                ins = self.ndi.map_coordinates((self.sdf * 1000.0).reshape(ng, ng, ng), ni.T, order=1, mode="nearest") < 0
+                ras_u, lab_u = ras_u[~ins], lab_u[~ins]
+            ref = self._anchor_springs(ras_u, lab_u, np.full(len(ras_u), self.h_mm, np.float32))[7]
+            K = np.asarray(K, float); AI = np.asarray(AI, int)
+            for i, (t_ml, t_u) in enumerate(zip(self.anchor_total_N_per_mm, ref)):
+                if t_ml > 0.0:
+                    K[AI == i] *= t_u / t_ml
+                    self.anchor_total_N_per_mm[i] = float(t_u)
+            K = list(K)
         self.anchor_p = np.array(P, np.int32)
         self.anchor_target = self.ras_to_sim(np.array(T).reshape(-1, 3)) if T else np.zeros((0, 3), np.float32)
         self.anchor_j = np.array(J, np.int32)
         self.anchor_k = np.array(K, np.float32)
         self.anchor_l0 = (np.array(L0) / 1000.0).astype(np.float32)
-        for s, t, n, kind in self.anchor_report:
-            self.log(f"[pelvis] anchor {s} -> {t}: {n} springs ({kind})")
+        for (s, t, n, kind), kt in zip(self.anchor_report, self.anchor_total_N_per_mm):
+            self.log(f"[pelvis] anchor {s} -> {t}: {n} springs ({kind}), {kt:.1f} N/mm")
 
     # --- tissue cut by the image field of view ---------------------------------
     def _build_boundary_pins(self):

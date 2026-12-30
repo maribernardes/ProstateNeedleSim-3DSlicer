@@ -178,6 +178,15 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         self.dxSpin.value = 0.0
         self.dxSpin.toolTip = "MPM grid spacing (particles are placed at half this spacing)"
         form.addRow("Grid spacing:", self.dxSpin)
+        self.gridCombo = qt.QComboBox()
+        self.gridCombo.addItem("from configuration (multi-level at 3 mm, uniform at 8 mm)", "config")
+        self.gridCombo.addItem("uniform", "uniform")
+        self.gridCombo.addItem("multi-level (fine around the planned path)", "multilevel")
+        self.gridCombo.toolTip = ("Multi-level grid: the grid spacing around the planned needle path and the prostate, "
+                                  "2x and 4x coarser further away (config 'refinement'; about 15x fewer particles at "
+                                  "3 mm). It is refined around the target and entry chosen here: re-picking a target "
+                                  "far from it after Build needs a rebuild.")
+        form.addRow("Grid levels:", self.gridCombo)
         self.buildButton = qt.QPushButton("Build simulation")
         self.buildButton.toolTip = "Build particles, bone surface, anchors and needle from the segmentation (rebuilds if one exists)"
         self.buildButton.minimumHeight = 32
@@ -190,6 +199,15 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         self.modelSummary = qt.QLabel("Nothing built yet: use the Setup tab."); self.modelSummary.wordWrap = True
         self.targetRunReadout = qt.QLabel(""); self.targetRunReadout.wordWrap = True
         sl.addWidget(self.modelSummary); sl.addWidget(self.targetRunReadout)
+
+        # --- Simulation ---
+        box = ctk.ctkCollapsibleButton(); box.text = "Simulation"; runLay.addWidget(box)
+        lay = qt.QHBoxLayout(box)
+        self.runButton = qt.QPushButton("Pause"); self.runButton.checkable = True
+        self.resetButton = qt.QPushButton("Reset")
+        self.cleanupButton = qt.QPushButton("Remove simulation")
+        for b in (self.runButton, self.resetButton, self.cleanupButton):
+            lay.addWidget(b)
 
         # --- Needle ---
         box = ctk.ctkCollapsibleButton(); box.text = "Needle"; runLay.addWidget(box)
@@ -216,15 +234,6 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         row = qt.QHBoxLayout(); row.addWidget(self.insertButton); row.addWidget(self.withdrawButton)
         form.addRow(row)
 
-        # --- Simulation ---
-        box = ctk.ctkCollapsibleButton(); box.text = "Simulation"; runLay.addWidget(box)
-        lay = qt.QHBoxLayout(box)
-        self.runButton = qt.QPushButton("Pause"); self.runButton.checkable = True
-        self.resetButton = qt.QPushButton("Reset")
-        self.cleanupButton = qt.QPushButton("Remove simulation")
-        for b in (self.runButton, self.resetButton, self.cleanupButton):
-            lay.addWidget(b)
-
         # --- Display ---
         box = ctk.ctkCollapsibleButton(); box.text = "Display"; box.collapsed = True; runLay.addWidget(box)
         form = qt.QFormLayout(box)
@@ -237,12 +246,29 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         self.view3dLabel = qt.QLabel("")
         row = qt.QHBoxLayout(); row.addWidget(self.view3dCombo); row.addWidget(self.view3dLabel)
         form.addRow("3D view:", row)
+        self.opacitySlider = ctk.ctkSliderWidget()
+        self.opacitySlider.minimum, self.opacitySlider.maximum = 0, 100
+        self.opacitySlider.singleStep, self.opacitySlider.decimals, self.opacitySlider.value = 5, 0, 100
+        self.opacitySlider.suffix = " %"
+        self.opacitySlider.toolTip = ("Opacity of the deforming surfaces in the 3D view, applied on top of each segment's "
+                                      "own opacity (display.opacity_3d: the skin stays lighter). Slice views are not affected.")
+        form.addRow("Surface opacity (3D):", self.opacitySlider)
         self.clipCheck = qt.QCheckBox("Hide tissue behind the needle tip (3D)")
         self.clipCheck.toolTip = ("Clip the 3D view with a plane through the needle tip, perpendicular to the needle "
                                   "at the tip: only tissue ahead of the tip is shown. Slice views are not clipped.")
         self.dispCheck = qt.QCheckBox("Colour surfaces by displacement (0-6 mm)")
+        self.followCheck = qt.QCheckBox("Slice views follow the needle tip")
+        self.followCheck.toolTip = ("Move each slice view along its normal so that it passes through the needle tip "
+                                    "while the needle moves (orientation and zoom are kept).")
         form.addRow(self.clipCheck)
+        form.addRow(self.followCheck)
         form.addRow(self.dispCheck)
+        self.fieldCheck = qt.QCheckBox("Show deformation field (slice views)")
+        self.fieldCheck.toolTip = ("The tissue deformation as a transform node ('MPM deformation field'): arrows "
+                                   "coloured by displacement in the slice views, updated while the simulation runs. "
+                                   "Display modes (grid, contours, 3D) are in the Transforms module; a node placed "
+                                   "under the transform is shown deformed.")
+        form.addRow(self.fieldCheck)
         self.plotButton = qt.QPushButton("Plot needle forces")
         self.punctureButton = qt.QPushButton("List punctures")
         row = qt.QHBoxLayout(); row.addWidget(self.plotButton); row.addWidget(self.punctureButton)
@@ -268,7 +294,11 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         self.cleanupButton.connect("clicked()", self.onCleanup)
         self.view3dCombo.connect("currentIndexChanged(int)", self.onView3d)
         self.clipCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.set_clip_behind_tip(v), quiet=True))
+        self.opacitySlider.connect("valueChanged(double)",
+                                   lambda v: self._do(lambda sc: sc.set_surface_opacity(v / 100.0), quiet=True))
+        self.followCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.set_follow_tip(v), quiet=True))
         self.dispCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.color_by("displacement" if v else "segment"), quiet=True))
+        self.fieldCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.set_show_field(v), quiet=True))
         self.plotButton.connect("clicked()", lambda: self._do(lambda sc: sc.plot_forces()))
         self.punctureButton.connect("clicked()", self.onPunctures)
         self.rasRadio.connect("toggled(bool)", lambda v: self.onTargetType())
@@ -307,7 +337,8 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
             running = self.logic.scene.is_running()
             self.runButton.blockSignals(True)
             self.runButton.checked = not running
-            self.runButton.text = "Resume" if not running else "Pause"
+            started = getattr(self.logic.scene.sim, "time", 0.0) > 0.0
+            self.runButton.text = "Pause" if running else ("Resume" if started else "Start")
             self.runButton.blockSignals(False)
 
     # ---------- slots ----------
@@ -344,7 +375,7 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
                 dx_mm=self.dxSpin.value or None, solver=self.solverCombo.currentData,
                 needle_model=self.needleModelCombo.currentData, target_ras=target,
                 guide_gap_mm=(self.guideGapSpin.value if self.guideGapSpin.value >= 0.0 else None),
-                entry_point_ras=entry_pt,
+                entry_point_ras=entry_pt, multilevel={"uniform": False, "multilevel": True}.get(self.gridCombo.currentData),
                 status_callback=self.onStatus, log=print,
                 view_3d=self.view3dCombo.currentData or None)
             self.rollSpin.blockSignals(True); self.rollSpin.value = int(round(sc.needle.bevel_deg)); self.rollSpin.blockSignals(False)
@@ -353,15 +384,24 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
             self.depthSpin.value = round(sc.target_depth(), 1)
             self._sync_view3d(sc)
             self.clipCheck.blockSignals(True); self.clipCheck.checked = sc.clip_behind_tip; self.clipCheck.blockSignals(False)
+            sc.set_surface_opacity(self.opacitySlider.value / 100.0)  # keep the slider's value across rebuilds
+            if self.fieldCheck.checked:                         # keep the user's choice across rebuilds
+                sc.set_show_field(True)
+            else:
+                self.fieldCheck.blockSignals(True); self.fieldCheck.checked = sc.show_field; self.fieldCheck.blockSignals(False)
+            if self.followCheck.checked:                        # keep the user's choice across rebuilds
+                sc.set_follow_tip(True)
+            else:
+                self.followCheck.blockSignals(True); self.followCheck.checked = sc.follow_tip; self.followCheck.blockSignals(False)
             m = sc.model
             self.modelSummary.text = (f"{self.solverCombo.currentText}, needle: {self.needleModelCombo.currentText}. "
-                                      f"{m.n} particles, grid {m.n_grid}^3 at {m.dx_mm:g} mm, on {sc.device}. "
+                                      f"{m.n:,} particles, {m.level_summary()}, on {sc.device}. "
                                       f"Segmentation: {seg.GetName()}.")
             self.rasWidget.blockSignals(True)
             self.rasWidget.coordinates = ",".join(f"{v:.1f}" for v in sc.target_tracker.reference_position())
             self.rasWidget.blockSignals(False)
             self._showTarget(sc.status())
-            sc.start()
+            # the simulation waits after Build: it starts with Start (Simulation) or Insert / Go to depth
             self.tabs.setCurrentIndex(self.runTabIndex)
         self._updateButtons()
 
@@ -517,7 +557,8 @@ class ProstateNeedleSimLogic(ScriptedLoadableModuleLogic):
         if self.scene is not None:
             self.cleanup()
         # pick up code edits without restarting Slicer
-        for mod in ("config", "seg_io", "anatomy", "needle", "tracking", "slicertissue", "solvers.mpm_explicit", "solvers"):
+        for mod in ("config", "seg_io", "anatomy", "needle", "tracking", "slicertissue", "solvers.multilevel",
+                    "solvers.mpm_explicit", "solvers"):
             importlib.reload(importlib.import_module(f"ProstateNeedleSimLib.{mod}"))
         importlib.reload(ProstateNeedleSimLib)
         importlib.reload(scene_mod)
