@@ -269,10 +269,27 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
                                    "Display modes (grid, contours, 3D) are in the Transforms module; a node placed "
                                    "under the transform is shown deformed.")
         form.addRow(self.fieldCheck)
-        self.plotButton = qt.QPushButton("Plot needle forces")
-        self.punctureButton = qt.QPushButton("List punctures")
-        row = qt.QHBoxLayout(); row.addWidget(self.plotButton); row.addWidget(self.punctureButton)
+        self.warpCheck = qt.QCheckBox("Deform volume:")
+        self.warpCheck.toolTip = ("Show the selected scalar volume deformed with the tissue: it is placed under the "
+                                  "deformation field transform (updated while the simulation runs) and resampled by "
+                                  "Slicer for display; its voxels are not changed. Unticking restores its previous "
+                                  "transform. Outside the tissue the field is zero.")
+        self.warpSelector = slicer.qMRMLNodeComboBox()
+        self.warpSelector.nodeTypes = ["vtkMRMLScalarVolumeNode"]
+        self.warpSelector.noneEnabled = True; self.warpSelector.addEnabled = False
+        self.warpSelector.removeEnabled = False
+        self.warpSelector.setMRMLScene(slicer.mrmlScene)
+        self.warpSelector.toolTip = "Scalar volume (for example the planning image) to deform with the tissue"
+        row = qt.QHBoxLayout(); row.addWidget(self.warpCheck); row.addWidget(self.warpSelector, 1)
         form.addRow(row)
+        self.plotCheck = qt.QCheckBox("Show needle plots (3D view + plots layout)")
+        self.plotCheck.toolTip = ("Switch to a layout with the 3D view and four plots against insertion depth, for the "
+                                  "last insertion: axial force (total, tip, shaft friction, punctures), tip deviation "
+                                  "from the planned line, target and prostate motion, prostate rotation. Updated "
+                                  "while the simulation runs; unchecking restores the previous layout.")
+        form.addRow(self.plotCheck)
+        self.punctureButton = qt.QPushButton("List punctures")
+        form.addRow(self.punctureButton)
 
         # --- Status ---
         box = ctk.ctkCollapsibleButton(); box.text = "Status"; runLay.addWidget(box)
@@ -299,7 +316,9 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         self.followCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.set_follow_tip(v), quiet=True))
         self.dispCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.color_by("displacement" if v else "segment"), quiet=True))
         self.fieldCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.set_show_field(v), quiet=True))
-        self.plotButton.connect("clicked()", lambda: self._do(lambda sc: sc.plot_forces()))
+        self.warpCheck.connect("toggled(bool)", lambda v: self.onWarpVolume())
+        self.warpSelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda n: self.onWarpVolume())
+        self.plotCheck.connect("toggled(bool)", lambda v: self._do(lambda sc: sc.set_show_plots(v), quiet=True))
         self.punctureButton.connect("clicked()", self.onPunctures)
         self.rasRadio.connect("toggled(bool)", lambda v: self.onTargetType())
         self.markupSelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda n: self.placeWidget.setCurrentNode(n))
@@ -331,7 +350,7 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
         built = self.logic.scene is not None
         for w in (self.rollSpin, self.speedSpin, self.depthSpin, self.depthButton, self.insertButton,
                   self.withdrawButton, self.runButton, self.resetButton, self.cleanupButton,
-                  self.plotButton, self.punctureButton):
+                  self.punctureButton):
             w.enabled = built
         if built:
             running = self.logic.scene.is_running()
@@ -342,6 +361,10 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
             self.runButton.blockSignals(False)
 
     # ---------- slots ----------
+    def onWarpVolume(self):
+        vol = self.warpSelector.currentNode() if self.warpCheck.checked else None
+        self._do(lambda sc: sc.set_warp_volume(vol), quiet=True)
+
     def onBuild(self):
         from ProstateNeedleSimLib import check_slicertissue_path
         seg = self.segSelector.currentNode()
@@ -389,6 +412,11 @@ class ProstateNeedleSimWidget(ScriptedLoadableModuleWidget):
                 sc.set_show_field(True)
             else:
                 self.fieldCheck.blockSignals(True); self.fieldCheck.checked = sc.show_field; self.fieldCheck.blockSignals(False)
+            self.onWarpVolume()                                # keep the deformed volume across rebuilds
+            if self.plotCheck.checked:
+                sc.set_show_plots(True)
+            else:
+                self.plotCheck.blockSignals(True); self.plotCheck.checked = sc.plots is not None; self.plotCheck.blockSignals(False)
             if self.followCheck.checked:                        # keep the user's choice across rebuilds
                 sc.set_follow_tip(True)
             else:
@@ -558,7 +586,7 @@ class ProstateNeedleSimLogic(ScriptedLoadableModuleLogic):
             self.cleanup()
         # pick up code edits without restarting Slicer
         for mod in ("config", "seg_io", "anatomy", "needle", "tracking", "slicertissue", "solvers.multilevel",
-                    "solvers.mpm_explicit", "solvers"):
+                    "solvers.mpm_explicit", "solvers", "plots"):
             importlib.reload(importlib.import_module(f"ProstateNeedleSimLib.{mod}"))
         importlib.reload(ProstateNeedleSimLib)
         importlib.reload(scene_mod)

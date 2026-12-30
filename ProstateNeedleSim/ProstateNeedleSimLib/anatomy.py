@@ -268,6 +268,25 @@ class PelvisModel:
                  f"per level {[int((self.plev == L).sum()) for L in range(nlev)]}; finest cells per level "
                  f"{[int((self.hier.act == L).sum()) for L in range(nlev)]}")
 
+    def in_bone(self, ras):
+        """True where the RAS point(s) lie inside a rigid (bone) segment (nearest voxel)."""
+        P = np.atleast_2d(np.asarray(ras, float))
+        ijk = np.rint(self.ras_to_ijk(P)).astype(int)
+        ok = np.all((ijk >= 0) & (ijk < self.shape), axis=1)
+        out = np.zeros(len(P), bool)
+        out[ok] = self.rigid[ijk[ok, 0], ijk[ok, 1], ijk[ok, 2]]
+        return out if np.ndim(ras) > 1 else bool(out[0])
+
+    def bone_on_path(self, a_ras, b_ras, step_mm=0.5):
+        """Length (mm) of the straight segment a-b inside bone, and the first point in bone (or None)."""
+        a, b = np.asarray(a_ras, float), np.asarray(b_ras, float)
+        n = max(2, int(np.ceil(np.linalg.norm(b - a) / step_mm)) + 1)
+        pts = a + np.linspace(0.0, 1.0, n)[:, None] * (b - a)
+        hit = self.in_bone(pts)
+        if not hit.any():
+            return 0.0, None
+        return float(hit.sum() * np.linalg.norm(b - a) / (n - 1)), pts[np.argmax(hit)]
+
     def path_levels(self, a_ras, b_ras, step_mm=1.0):
         """Grid level of the finest cells along the segment a-b (RAS mm); zeros for a uniform grid."""
         a, b = np.asarray(a_ras, float), np.asarray(b_ras, float)

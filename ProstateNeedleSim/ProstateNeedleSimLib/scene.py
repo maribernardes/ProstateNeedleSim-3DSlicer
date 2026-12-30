@@ -96,6 +96,8 @@ class SimulationScene:
             raise ValueError(f"display.view_3d must be one of {self.VIEW_3D_MODES}, not '{self.view_3d}'")
         self.surfaces_in_3d = self.view_3d in ("surfaces", "both")
         self.surface_opacity = float(dcfg.get("surface_opacity", 1.0))
+        self._trace, self._motion = [], []     # per tick: needle tip; per display refresh: target/prostate motion
+        self.plots = None
         self._make_nodes()
         self.set_view_3d(self.view_3d, source=self.view_3d_source)
         self.set_clip_behind_tip(bool(dcfg.get("clip_behind_tip", False)))
@@ -103,6 +105,8 @@ class SimulationScene:
         self.show_field = False
         if dcfg.get("show_deformation_field", False):
             self.set_show_field(True)
+        if dcfg.get("show_needle_plots", False):
+            self.set_show_plots(True)
         # single-shot timer re-armed after each tick: at least tick_ms of idle time between ticks, so
         # Slicer and the desktop compositor get the GPU and event loop (a repeating timer fired
         # back-to-back when a tick took longer than tick_ms, which made the windows flicker)
@@ -414,6 +418,11 @@ class SimulationScene:
         if self.target_locked():
             self.log("Target locked: withdraw the needle to change it.")
             return False
+        if self.model.in_bone(ras):                         # bone is rigid and does not move: no target there
+            self.log(f"Target refused: {np.round(np.asarray(ras, float), 1)} is inside bone. Pick a point in soft tissue.")
+            if getattr(self, "_target_prog", None) is not None and getattr(self, "target_node", None) is not None:
+                self.target_node.SetNthControlPointPosition(0, *self._target_prog)
+            return False
         if reference:
             where = self.target_tracker.attach_reference(ras)
         else:
@@ -430,11 +439,20 @@ class SimulationScene:
         """Recompute the guide position and direction for the current target (needle withdrawn)."""
         self.entry = self._entry_for(self.target)
         self._check_refinement()
+        self._check_bone_on_path()
         self.entry_node.SetNthControlPointPosition(0, *self.entry)
         nd = self.needle
         nd.T = self.entry.copy(); nd.template_cmd = self.entry.copy()
         nd.dir = self.dir0.copy(); nd.dir_cmd = self.dir0.copy()
         self.depth_cmd = min(self.depth_cmd, 0.0)
+
+    def _check_bone_on_path(self):
+        """Warn when the straight path from the guide to the target crosses bone (e.g. pubic arch
+        interference). The needle model does not interact with bone: it would pass through it."""
+        L, p = self.model.bone_on_path(self.entry, self.target)
+        if L > 0.0:
+            self.log(f"WARNING: the planned path crosses bone for {L:.1f} mm (first at {np.round(p, 1)}). "
+                     "The simulated needle is not stopped or deflected by bone: choose another target or entry.")
 
     def _check_refinement(self):
         """Multi-level grid: warn if the planned path leaves the finest level (built for another path)."""
@@ -506,10 +524,11 @@ class SimulationScene:
             self.needle.bevel_deg, self.needle.vmax = prev.bevel_deg, prev.vmax
         self.sim.set_needle(self.needle)
         self.depth_cmd = 0.0
+        self._trace, self._motion = [], []
         if self.target_tracker.p0 is not None:
             self._follow_target(self.model.ras0)
         self._update_display()
-        if getattr(self, "show_field", False):
+        if self._field_active():
             self._update_field(force=True)
         self._report(0.0)
 
@@ -535,6 +554,32 @@ class SimulationScene:
             self._update_field(force=True)
         elif node is not None and slicer.mrmlScene.GetNodeByID(node.GetID()) is not None:
             node.GetDisplayNode().SetVisibility(False)
+
+    def _field_active(self):
+        """The field is kept up to date while its arrows are shown or a volume is deformed with it."""
+        return bool(getattr(self, "show_field", False)) or getattr(self, "_warp_volume", None) is not None
+
+    def set_warp_volume(self, volume_node=None):
+        """Deform a scalar volume with the tissue: the volume is placed under the deformation field
+        transform ('MPM deformation field', updated while the simulation runs), so Slicer shows it resampled
+        in the deformed state; the volume's voxels are not changed. None restores the previous volume's
+        parent transform. A transform the volume was already under is replaced while it is deformed."""
+        old = getattr(self, "_warp_volume", None)
+        if old is not None and slicer.mrmlScene.GetNodeByID(old.GetID()) is not None:
+            old.SetAndObserveTransformNodeID(self._warp_parent)
+        self._warp_volume, self._warp_parent = None, None
+        if volume_node is None:
+            return None
+        self._warp_parent = volume_node.GetTransformNodeID()
+        if self._warp_parent:
+            tn = slicer.mrmlScene.GetNodeByID(self._warp_parent)
+            self.log(f"Volume '{volume_node.GetName()}' was under transform '{tn.GetName() if tn else self._warp_parent}': "
+                     "replaced by the deformation field while deformed (restored when switched off).")
+        self._warp_volume = volume_node
+        node = self._update_field(force=True)
+        volume_node.SetAndObserveTransformNodeID(node.GetID())
+        self.log(f"Volume '{volume_node.GetName()}' deformed with the tissue (shown resampled; voxels unchanged)")
+        return node
 
     def show_deformation_field(self, spacing_mm=None):
         """One snapshot of the current deformation (see set_show_field); returns the transform node."""
@@ -577,22 +622,32 @@ class SimulationScene:
             img = gt.GetDisplacementGrid()
             img.GetPointData().GetScalars().Modified(); img.Modified(); gt.Modified()
         node.SetAndObserveTransformToParent(gt)
-        node.GetDisplayNode().SetVisibility(True)
+        node.GetDisplayNode().SetVisibility(bool(getattr(self, "show_field", False)))
         return node
 
-    def plot_forces(self):
+    def insertion_window(self):
+        """(t0, t1) of the last insertion: the last run of increasing depth in the needle log, from the
+        start of the advance to the stop (planned depth reached); None before any insertion."""
         arr = self.force_table()
         if arr is None:
-            self.log("no needle data yet"); return None
-        names = ["time (ms)", "depth (mm)", "tip force (N)", "friction (N)", "total (N)", "tip deflection (mm)"]
-        try:
-            slicer.util.plot(arr, xColumnIndex=0, columnNames=names, title="Needle forces")
-        except Exception as e:
-            self.log(f"plot failed: {e}")
-        return arr
+            return None
+        D = arr[:, 1]
+        inc = np.flatnonzero(np.diff(D) > 1e-7)
+        if len(inc) == 0:
+            return None
+        k1 = inc[-1] + 1
+        k0 = inc[-1]
+        while k0 > 0 and D[k0] - D[k0 - 1] > 1e-7:
+            k0 -= 1
+        return arr[k0, 0] / 1000.0, arr[k1, 0] / 1000.0
+
+    def plot_forces(self):          # backwards compatible: show the needle plots
+        return self.set_show_plots(True)
 
     def cleanup(self):
         self.stop()
+        self.set_show_plots(False)
+        self.set_warp_volume(None)
         self._remove_status_line()
         sdisp = self.seg_node.GetDisplayNode()
         if sdisp is not None:
@@ -619,6 +674,7 @@ class SimulationScene:
         if n > 0:
             sim_t = self.sim.time
             self.sim.step(n)                # ends with a device sync (needle force read-back)
+            self._trace.append((float(self.sim.time), self.needle.depth_mm(), *self.needle.tip))
             ms = (time.time() - t0) * 1e3 / n
             self._last_ms = ms
             if wall > 0.0:                  # simulated / wall time over this tick (1 = real time)
@@ -722,6 +778,11 @@ class SimulationScene:
             p["sl"] = None
         for p in shown:
             p["sl"] = slice(o, o + len(p["idx"])); parts.append(p["idx"]); o += len(p["idx"])
+        pidx = self.model._label_particles(self.motion_structure)
+        self._pro_sl = None
+        if len(pidx) >= 4:
+            self._pro_sl = slice(o, o + len(pidx)); parts.append(pidx); o += len(pidx)
+            self._pro_X0 = self.model.ras0[pidx].astype(float)
         tidx = self.target_tracker.idx
         self._target_sl = None
         if tidx is not None:
@@ -739,12 +800,50 @@ class SimulationScene:
                              np.vstack(vw) if vw else np.zeros((0, K), np.float32))
         self._ras = self.model.ras0.copy()          # full array: only the target's particles are refreshed
 
+    @property
+    def motion_structure(self):
+        return self.model.cfg.get("display", {}).get("motion_structure", "prostate")
+
+    def _log_motion(self, pts):
+        """One row per display refresh: time, depth, target now (3), target planned (3),
+        structure centroid displacement (3), structure rotation angles about R, A, S (deg)."""
+        t = float(self.sim.time)
+        if self._motion and abs(self._motion[-1][0] - t) < 1e-12:
+            return
+        cd, ang = np.zeros(3), np.zeros(3)
+        if getattr(self, "_pro_sl", None) is not None:
+            X, X0 = pts[self._pro_sl].astype(float), self._pro_X0
+            c0, c1 = X0.mean(0), X.mean(0)
+            U, _, Vt = np.linalg.svd((X0 - c0).T @ (X - c1))
+            Rm = Vt.T @ np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T
+            ang = np.degrees(np.arctan2([Rm[2, 1], Rm[0, 2], Rm[1, 0]], [Rm[2, 2], Rm[0, 0], Rm[1, 1]]))
+            cd = c1 - c0
+        ref = (self.target_tracker.reference_position() if self.target_tracker.p0 is not None
+               else np.asarray(self.target, float))
+        self._motion.append((t, self.needle.depth_mm(), *np.asarray(self.target, float), *ref, *cd, *ang))
+        if self.plots is not None:
+            self.plots.update()
+
+    def set_show_plots(self, on=True):
+        """Needle plots on/off: a layout with the 3D view and four stacked plots against insertion depth
+        (axial force, tip deviation from the planned line, target / structure motion, structure rotation),
+        updated while the simulation runs. Off restores the previous layout."""
+        from .plots import NeedlePlots
+        if on and self.plots is None:
+            self.plots = NeedlePlots(self)
+            self.plots.show()
+        elif not on and self.plots is not None:
+            self.plots.hide()
+            self.plots = None
+        return self.plots is not None
+
     def _update_display(self):
         pts, dv = self.sim.display_data()
         if self.target_tracker.p0 is not None:
             if self._target_sl is not None:
                 self._ras[self.target_tracker.idx] = pts[self._target_sl]
             self._follow_target(self._ras)
+        self._log_motion(pts)
         for p in self.particle_sets:
             if p["sl"] is not None and p["node"].GetDisplayNode().GetVisibility3D():
                 p["view"][:] = pts[p["sl"]]
@@ -757,7 +856,7 @@ class SimulationScene:
         self._set_needle_polyline(self.needle.centerline())
         if getattr(self, "follow_tip", False):
             self._jump_slices_to_tip()
-        if getattr(self, "show_field", False):
+        if self._field_active():
             self._update_field()
         if self.clip_behind_tip:
             self._update_tip_plane()

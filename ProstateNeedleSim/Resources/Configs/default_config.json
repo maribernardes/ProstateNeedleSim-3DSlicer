@@ -107,7 +107,7 @@
         "muscle",
         "diaphragm",
         "sphincter",
-        "cruras",
+        "crura",
         "bulb"
       ],
       "role": "soft",
@@ -250,11 +250,11 @@
       "_note": "puborectalis sling at the anorectal junction; 3.9 mm gap in v4"
     },
     {
-      "structure": "coccygenus",
+      "structure": "coccygeus",
       "to": "pelvic bone"
     },
     {
-      "structure": "coccygenus",
+      "structure": "coccygeus",
       "to": "sacrum"
     },
     {
@@ -307,15 +307,15 @@
       "to": "anal can"
     },
     {
-      "structure": "annal sphincter",
+      "structure": "anal sphincter",
       "to": "anal can"
     },
     {
-      "structure": "annal sphincter",
+      "structure": "anal sphincter",
       "to": "perineal body"
     },
     {
-      "structure": "annal sphincter",
+      "structure": "anal sphincter",
       "to": "anococcygeal"
     },
     {
@@ -362,10 +362,10 @@
     },
     {
       "structure": "ischiocavernosus",
-      "to": "penis cruras"
+      "to": "penis crura"
     },
     {
-      "structure": "penis cruras",
+      "structure": "penis crura",
       "to": "pelvic bone"
     },
     {
@@ -556,12 +556,15 @@
     "field_spacing_mm": 3.0,
     "field_glyph_spacing_mm": 6.0,
     "field_refresh_ms": 500,
+    "show_needle_plots": false,
+    "plot_refresh_ms": 1000,
+    "motion_structure": "prostate",
     "max_particles_3d": 100000,
     "tick_budget_ms": 80.0,
     "real_time": true,
     "idle_ms": 10,
     "refresh_ms": 250,
-    "_note": "segments (name substrings) whose particles / deforming outlines start hidden. markup_glyph_size_mm: absolute size of the target and entry markers in mm (Slicer's default is relative, 3% of the view). opacity_3d: 3D opacity by segment name substring; surface_opacity: factor 0-1 on top of it for the 3D surfaces (module slider) (the skin segment is a closed shell around the whole field of view and would hide everything inside). view_3d: what the 3D view shows: particles, surfaces (the deforming segment surfaces; lighter, no particle positions copied) or both; slice views always show the surfaces. clip_behind_tip: 3D view shows only the tissue ahead of a plane through the needle tip, perpendicular to the needle at the tip. max_particles_3d: at most this many particles drawn in 3D (every k-th; the simulation uses all). tick_budget_ms: solver time between display updates (steps per update sized to it), refresh_ms: screen refresh at most this often (each refresh costs Slicer 0.1-0.3 s at 3 mm; the solver keeps running in between). Tip clipping moves its plane only after 0.5 mm / 1 deg of tip motion (each move re-clips all models). real_time: simulated time never runs ahead of the wall clock (the needle moves at the set speed even when the solver is faster than real time; the status line shows the simulated / wall time ratio). idle_ms: pause after each update so Slicer and the desktop get the GPU (none made the windows flicker; 20 ms with a 30 ms budget was flicker-free but slow); only the particles the display needs are copied from the device. show_deformation_field: start with the deformation field shown (module checkbox); field_spacing_mm: grid spacing of its transform (particle displacements resampled by inverse distance, zero outside the tissue); field_glyph_spacing_mm: arrow spacing in the slice views; field_refresh_ms: the field is updated at most this often while running."
+    "_note": "segments (name substrings) whose particles / deforming outlines start hidden. markup_glyph_size_mm: absolute size of the target and entry markers in mm (Slicer's default is relative, 3% of the view). opacity_3d: 3D opacity by segment name substring; surface_opacity: factor 0-1 on top of it for the 3D surfaces (module slider) (the skin segment is a closed shell around the whole field of view and would hide everything inside). view_3d: what the 3D view shows: particles, surfaces (the deforming segment surfaces; lighter, no particle positions copied) or both; slice views always show the surfaces. clip_behind_tip: 3D view shows only the tissue ahead of a plane through the needle tip, perpendicular to the needle at the tip. max_particles_3d: at most this many particles drawn in 3D (every k-th; the simulation uses all). tick_budget_ms: solver time between display updates (steps per update sized to it), refresh_ms: screen refresh at most this often (each refresh costs Slicer 0.1-0.3 s at 3 mm; the solver keeps running in between). Tip clipping moves its plane only after 0.5 mm / 1 deg of tip motion (each move re-clips all models). real_time: simulated time never runs ahead of the wall clock (the needle moves at the set speed even when the solver is faster than real time; the status line shows the simulated / wall time ratio). idle_ms: pause after each update so Slicer and the desktop get the GPU (none made the windows flicker; 20 ms with a 30 ms budget was flicker-free but slow); only the particles the display needs are copied from the device. show_deformation_field: start with the deformation field shown (module checkbox); field_spacing_mm: grid spacing of its transform (particle displacements resampled by inverse distance, zero outside the tissue); field_glyph_spacing_mm: arrow spacing in the slice views; field_refresh_ms: the field is updated at most this often while running. show_needle_plots: start with the needle plots layout (3D view + 4 plots vs insertion depth for the last insertion; module checkbox); plot_refresh_ms: plots refreshed at most this often; motion_structure: segment name substring whose centroid motion and rotation are plotted."
   },
   "boundary": {
     "pin_mm": 6.0,
